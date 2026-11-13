@@ -42,6 +42,27 @@ CONF_FILE = os.path.join(CONF_DIR, "config.json")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")), "signalspanaren")
 WEBRX_CACHE = os.path.join(CACHE_DIR, "webbmottagare.json")
 CSS_FILE = os.path.join(CONF_DIR, "style.css")
+
+
+def _oskalad_start():
+    """Inställningen "Rita oskalat": på Wayland med delskalning (t.ex. 125 %) kan GTK inte rita i en annan
+    skala än skärmens. Via X11 (XWayland) får programmet skärmens riktiga bildpunkter (1920×1080) och ritar
+    allt – text, knappar, marginaler – som på en oskalad skärm. Måste avgöras innan GTK öppnar skärmen."""
+    if os.environ.get("XDG_SESSION_TYPE") != "wayland" or not os.environ.get("DISPLAY") \
+            or os.environ.get("GDK_BACKEND"):
+        return
+    try:
+        import json as _json
+        with open(CONF_FILE, encoding="utf-8") as fh:
+            if not _json.load(fh).get("skala_anpassa"):
+                return
+    except Exception:
+        return
+    os.environ["GDK_BACKEND"] = "x11"
+    os.environ["SIGNALSPANAREN_OSKALAD"] = "1"
+
+
+_oskalad_start()
 MANUAL_FILE = os.path.join(APP_DIR, "MANUAL.txt")
 
 OLD_NAME = "radiospanaren"          # programmet hette Radiospanaren före 2.8.0
@@ -351,7 +372,7 @@ DEFAULT_CONF = {
     "scan_step_khz": 12.5, "scan_hold": 2.0, "scan_max_listen": 0.0, "scan_dwell_ms": 300, "det_thresh": 12.0,
     "det_enabled": True, "auto_rec": False, "web_enabled": False, "web_port": 8073,
     "web_public": False, "iq_format": 0, "play_file": "", "play_speed": 0, "play_loop": False,
-    "play_override": {}, "lockout": [], "bookmarks": DEFAULT_BOOKMARKS, "window": None, "window_max": False, "skarm_lage": "auto", "sidebar_width": 330,
+    "play_override": {}, "lockout": [], "bookmarks": DEFAULT_BOOKMARKS, "window": None, "window_max": False, "skarm_lage": "auto", "skala_anpassa": False, "sidebar_width": 330,
 }
 
 COLORMAPS = {
@@ -5547,6 +5568,9 @@ def run_gui(args):
             self.set_default_size(w, h)
             if maxi or conf.get("window_max"):
                 self.maximize()
+            k = skarm.anpassa_skalning(conf.get("skala_anpassa", False))
+            if k:
+                log.info("Rita oskalat: X11-läge, textupplösning 96 dpi (skärmens skalning används inte)")
             kompakt = skarm.ar_kompakt(conf.get("skarm_lage", "auto"))
             skarm.satt_kompakt(self, kompakt)
             skarm.folj_skarm(self, lambda: self.conf.get("skarm_lage", "auto"), self._on_ny_skarm)
@@ -5652,13 +5676,17 @@ def run_gui(args):
             self._bottom_grown = False
             def _restore_bottom(*_):
                 mx = right.get_property("max-position")
-                bh = self.conf.get("bottom_height")
+                bh = self.conf.get("bottom_px")     # panelens verkliga höjd (gamla bottom_height används inte)
                 if self._bottom_restored or mx <= 0:
                     return
                 self._bottom_restored = True
                 if bh:
                     self._bottom_grown = True     # användarens sparade höjd gäller
-                    right.set_position(max(min(200, mx // 2), mx - int(bh)))   # vattenfallet behåller minst 200 px
+                    H = right.get_height()
+                    minst = right.get_end_child().measure(Gtk.Orientation.VERTICAL, -1)[0]
+                    handtag = max(0, H - mx - minst)
+                    # vattenfallet behåller minst 200 px
+                    right.set_position(max(min(200, mx // 2), min(mx, H - handtag - int(bh))))
                 else:
                     right.set_position(int(mx * (0.55 if mx < 700 else 0.6)))
             right.connect("notify::max-position", _restore_bottom)
@@ -5929,6 +5957,9 @@ def run_gui(args):
             self.skarm_row = self._combo(g, "Skärmanpassning", ["Automatiskt", "Normal", "Kompakt"],
                                          lagen.index(c.get("skarm_lage")) if c.get("skarm_lage") in lagen else 0,
                                          self._on_skarm_lage)
+            self.skala_row = self._switch(g, "Rita oskalat", bool(c.get("skala_anpassa")),
+                                          self._on_skala_anpassa)
+            self.skala_row.set_subtitle("Allt blir mindre när skärmen är skalad (t.ex. 125 %), så att mer ryms. Gäller efter omstart")
             self._skarm_subtitle()
             box.append(g)
 
@@ -6070,6 +6101,8 @@ def run_gui(args):
             self._make_collapsible(box)
 
             sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            sw.set_overlay_scrolling(False)        # alltid synlig rullningslist – annars ser panelen avklippt ut
+            sw.add_css_class("undershoot-bottom")  # toning i nederkanten när det finns mer nedanför
             sw.set_child(box)
             sw.set_size_request(280, -1)
             return sw
@@ -6257,7 +6290,11 @@ def run_gui(args):
             bb.connect("clicked", lambda *_: self.toggle_analys_window())
             self.an_placeholder.set_child(bb)
             self.an_tab_label = Gtk.Label(label="Signalanalys")
-            self.an_page = nb.append_page(self.an_holder, self.an_tab_label)
+            # Rullning: analysen kräver annars ~370 punkters höjd och tvingar hela nedre panelen till det,
+            # även när en annan flik visas – då går vattenfallet inte att dra större.
+            an_sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            an_sw.set_child(self.an_holder)
+            self.an_page = nb.append_page(an_sw, self.an_tab_label)
             nb.connect("switch-page", self._on_bottom_page)
             return nb
 
@@ -7394,7 +7431,7 @@ def run_gui(args):
                 kompakt = self.has_css_class("kompakt")
             w, h, s = self.skarm.skarm(self)
             self.skarm_row.set_subtitle(f"{w}×{h} · {'kompakt' if kompakt else 'normal'}")
-            self.skarm_row.set_tooltip_text(f"Skärmen är {w}×{h} bildpunkter (skala {s}). Automatiskt = kompakt "
+            self.skarm_row.set_tooltip_text(f"Skärmen är {w}×{h} bildpunkter (skala {s:g}). Automatiskt = kompakt "
                                             f"läge när skärmen är lägre än {self.skarm.KOMPAKT_HOJD} bildpunkter.")
 
         def _on_skarm_lage(self, i):
@@ -7404,6 +7441,12 @@ def run_gui(args):
             self.skarm.satt_kompakt(self, on)
             self._skarm_subtitle(on)
             log.info("Skärmanpassning: %s (%s, %s läge)", lage, self.skarm.beskriv(self), "kompakt" if on else "normalt")
+
+        def _on_skala_anpassa(self, on):
+            self.conf["skala_anpassa"] = bool(on)
+            save_conf(self.conf)
+            log.info("Rita oskalat: %s (gäller efter omstart)", "på" if on else "av")
+            self.toast("Starta om Signalspanaren för att ändringen ska gälla")
 
         def _on_ny_skarm(self, on):
             if hasattr(self, "skarm_row"):
@@ -8582,7 +8625,7 @@ def run_gui(args):
                 self.conf["sidebar_width"] = self.outer.get_position()
                 rp = self.right_paned
                 if rp.get_height() > 0:
-                    self.conf["bottom_height"] = rp.get_property("max-position") - rp.get_position()
+                    self.conf["bottom_px"] = rp.get_end_child().get_height()
                 if self.ship_win is not None:
                     self.conf["ship_map_view"] = list(self.ship_win.mp.view())
                 save_conf(self.conf)

@@ -40,11 +40,10 @@ _installerad = False
 _css = None
 
 
-def skarm(widget=None):
-    """(bredd, höjd, skala) för skärmen widgeten visas på, annars första skärmen."""
+def _monitor(widget=None):
     disp = Gdk.Display.get_default()
     if disp is None:
-        return FALLBACK
+        return None
     mon = None
     if widget is not None:
         root = widget.get_root() if hasattr(widget, "get_root") else widget
@@ -57,17 +56,50 @@ def skarm(widget=None):
     if mon is None:
         mons = disp.get_monitors()
         if mons.get_n_items() == 0:
-            return FALLBACK
+            return None
         mon = mons.get_item(0)
+    return mon
+
+
+def skalning(widget=None):
+    """Skärmens skalning som decimaltal (1,25 vid 125 %). get_scale_factor avrundar uppåt till heltal."""
+    mon = _monitor(widget)
+    if mon is None:
+        return 1.0
+    try:
+        return float(mon.get_scale())           # GTK 4.14+
+    except Exception:
+        return float(mon.get_scale_factor())
+
+
+def skarm(widget=None):
+    """(bredd, höjd, skala) för skärmen widgeten visas på, annars första skärmen."""
+    mon = _monitor(widget)
+    if mon is None:
+        return FALLBACK
     g = mon.get_geometry()
     if g.width <= 0 or g.height <= 0:
         return FALLBACK
-    return g.width, g.height, mon.get_scale_factor()
+    return g.width, g.height, skalning(widget)
+
+
+def anpassa_skalning(on, widget=None):
+    """"Rita oskalat": programmet har startats i X11-läge (se _oskalad_start i huvudprogrammet) och ser då
+    skärmens riktiga bildpunkter. Här sätts textupplösningen till 96 dpi, annars förstorar skrivbordets
+    Xft.dpi (120 vid 125 %) texten ändå. Returnerar True när oskalat läge används."""
+    import os
+    if not on or not os.environ.get("SIGNALSPANAREN_OSKALAD"):
+        return False
+    st = Gtk.Settings.get_default()
+    if st is None:
+        return False
+    st.set_property("gtk-xft-dpi", 96 * 1024)
+    return True
 
 
 def beskriv(widget=None):
     w, h, s = skarm(widget)
-    return f"{w}×{h} (skala {s})"
+    return f"{w}×{h} (skala {s:g})"
 
 
 def ryms(w, h, widget=None):
@@ -123,7 +155,7 @@ def folj_skarm(win, lage_fn, andrad=None):
             g = mon.get_geometry()
             on = ar_kompakt(lage_fn(), win)
             satt_kompakt(win, on)
-            log.info("Skärm: %d×%d (skala %d) – %s läge", g.width, g.height, mon.get_scale_factor(),
+            log.info("Skärm: %d×%d (skala %g) – %s läge", g.width, g.height, skalning(win),
                      "kompakt" if on else "normalt")
             if andrad is not None:
                 andrad(on)
