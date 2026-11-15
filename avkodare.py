@@ -314,6 +314,12 @@ class BurstChannel:
                 self.quiet = self.quiet + 1 if pdb < self.floor + 4 else 0
                 if self.quiet >= 5 or len(self.buf) > 400:
                     self.active = False
+                    if self.quiet < 5:
+                        # ingen tystnad på 4 s: bruset har stigit (t.ex. ändrad förstärkning) eller kanalen
+                        # är fullt upptagen. Lyft golvet till de svagaste bitarna – annars skickas 4 s
+                        # långa "skurar" till avkodning i all evighet
+                        pw = [float(np.mean(np.abs(b) ** 2)) for b in self.buf]
+                        self.floor = 10 * np.log10(float(np.percentile(pw, 10)) + 1e-20)
                     seg = np.concatenate(self.buf)
                     self.buf = []
                     level = 10 * np.log10(float(np.mean(np.abs(seg) ** 2)) + 1e-20) - self.floor

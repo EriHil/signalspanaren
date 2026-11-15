@@ -37,6 +37,25 @@ class AnalysisDataTests(unittest.TestCase):
         self.assertIn("identiteten inte kan bekräftas", prompt)
         self.assertIn("uttryckligen har bekräftat", prompt)
 
+    def test_analysis_goes_last_so_the_prompt_prefix_stays_cacheable(self):
+        hist = [{"role": "user", "content": "Vad är det här?"}, {"role": "assistant", "content": "RTTY."},
+                {"role": "user", "content": "Och nu?"}]
+        ut = ai.med_analys(hist, "SNR: 18.4 dB")
+        self.assertEqual(ut[:2], hist[:2])                       # tidigare samtal oförändrat
+        self.assertTrue(ut[2]["content"].startswith("Och nu?"))  # frågan först, analysen efter
+        self.assertTrue(ut[2]["content"].endswith("SNR: 18.4 dB"))
+        self.assertEqual(hist[2]["content"], "Och nu?")          # historiken sparas utan analys
+        self.assertEqual(ai.med_analys(hist, None), hist)
+        self.assertNotIn("SNR", ai.systemprompt())               # systemprompten är densamma i varje anrop
+
+    def test_usage_reports_cache_hits_for_openai_and_deepseek_formats(self):
+        self.assertEqual(ai._anvandning({"usage": {"prompt_tokens": 900, "completion_tokens": 50,
+                                                   "prompt_tokens_details": {"cached_tokens": 640}}}),
+                         {"in": 900, "cache": 640, "ut": 50})
+        self.assertEqual(ai._anvandning({"usage": {"prompt_tokens": 900, "completion_tokens": 50,
+                                                   "prompt_cache_hit_tokens": 512}})["cache"], 512)
+        self.assertEqual(ai._anvandning({"choices": []}), {})
+
     def test_suggestion_requires_expected_string_fields_and_is_bounded(self):
         self.assertIsNone(ai.forslag_ur('FÖRSLAG={"namn":"VOLMET"}'))
         self.assertIsNone(ai.forslag_ur('FÖRSLAG={"namn":["VOLMET"],"typ":"Flyg","not":""}'))

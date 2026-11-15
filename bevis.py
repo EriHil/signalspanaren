@@ -277,6 +277,7 @@ class Bevismotor:
     SKALA = 0.35        # poäng per steg → log-sannolikhet (steg är inte oberoende)
     BYT_TID = 3.0       # s: en ny typ måste leda så här länge innan visningen byter
     BYT_MARG = 0.2
+    GLOM_BRUS = 0.5     # andel av brusbevisen som står kvar efter ett steg där en signal syns
 
     def __init__(self):
         self.nollstall()
@@ -305,6 +306,14 @@ class Bevismotor:
                     self.A[h][term] *= k
         self.t = now
         self.n += 1
+        # En signal som slår till efter en lång stund brus (flygradio, korta anrop): bevisen för brus gäller
+        # tiden före sändningen och säger inget om den. Utan detta måste den nya signalen först beta av
+        # ~20 poängs försprång, och visningen bytte först efter 2–5 s – ofta när sändningen redan var slut.
+        raw = feat.get("fam_ra") or feat.get("fam")
+        if raw not in (None, "BRUS", "OKÄND") or (narv is not None and narv >= 2.0) or (feat.get("snr") or 0.0) > 8:
+            for term, v in self.A["BRUS"].items():
+                if v > 0:
+                    self.A["BRUS"][term] = v * self.GLOM_BRUS
         for h, termer in steg_bevis(feat, f_abs, bredd, tal, ft, narv, sedd).items():
             for term, v in termer.items():
                 self.A[h][term] = self.A[h].get(term, 0.0) + self.SKALA * v
@@ -321,6 +330,8 @@ class Bevismotor:
                 self.visad = bast           # efter ~4 s visas bästa gissningen (som osäker under 55 %)
         elif bast != self.visad and p[self.visad] < 0.2 and p[bast] >= 0.6:
             self.visad, self.utmanare = bast, None        # den visade är uppenbart fel – vänta inte
+        elif self.visad == "BRUS" and bast != "BRUS" and p["BRUS"] < 0.2 and p[bast] >= 0.45:
+            self.visad, self.utmanare = bast, None        # brus är ingen signaltyp att hålla fast vid
         elif bast != self.visad and p[bast] - p[self.visad] >= self.BYT_MARG:
             if self.utmanare != bast:
                 self.utmanare, self.utm_t = bast, now

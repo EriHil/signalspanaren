@@ -113,6 +113,8 @@ class SigMFWriter:
 class WavWriter:
     """2-kanals int16-WAV. Byter till en ny fil om mittfrekvensen ändras (WAV har bara en frekvens)."""
 
+    MAX_DATA = 0xFFFFFFFF - (1 << 20)     # WAV rymmer högst 4 GiB (32-bitars längdfält) – byt fil innan dess
+
     def __init__(self, base, rate, center):
         self.dir, self.stem = os.path.split(base)
         self.rate = int(rate)
@@ -129,6 +131,10 @@ class WavWriter:
         ts = datetime.datetime.now()
         name = f"{self.stem}_{int(round(center))}Hz_{ts:%H-%M-%S_%d-%m-%Y}.wav"
         self.path = os.path.join(self.dir, name)
+        k = 2
+        while self.path in self.paths or os.path.exists(self.path):     # två filbyten inom samma sekund
+            self.path = os.path.join(self.dir, f"{name[:-4]}_{k}.wav")
+            k += 1
         self.f = open(self.path, "wb")
         self.t0 = datetime.datetime.now(datetime.timezone.utc)
         self.f.write(self._header(0))
@@ -150,8 +156,8 @@ class WavWriter:
                 b"data" + struct.pack("<I", nbytes))
 
     def write(self, x, center, raw=None):
-        if abs(center - self.center) > 0.5:
-            self._open(center)
+        if abs(center - self.center) > 0.5 or (self.n + len(x)) * 4 > self.MAX_DATA:
+            self._open(center)          # ny mittfrekvens, eller filen närmar sig WAV-formatets gräns
         v = np.empty(len(x) * 2, np.int16)
         v[0::2] = np.clip(x.real * 32767, -32768, 32767)
         v[1::2] = np.clip(x.imag * 32767, -32768, 32767)

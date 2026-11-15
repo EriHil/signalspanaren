@@ -289,6 +289,42 @@ def systemprompt(analys=None):
     return SYSTEM if not analys else SYSTEM + "\n\nAktuell analys:\n" + analys
 
 
+def med_analys(meddelanden, analys):
+    """Chattens meddelanden med den aktuella analysen sist i den senaste frågan.
+
+    Leverantörernas automatiska prompt-cache känner igen anrop som BÖRJAR likadant som ett tidigare och
+    räknar de tokens billigare (Groq, DeepSeek, Gemini, OpenAI). Analysen ändras mellan frågorna. Låg den
+    i systemmeddelandet (först) bröts likheten direkt; sist i den senaste frågan är systemprompten och
+    hela det tidigare samtalet oförändrat från anrop till anrop. Historiken sparas utan analys, så bara
+    den senaste analysen skickas – lika många tokens som förut."""
+    ut = [dict(m) for m in meddelanden]
+    if analys:
+        for m in reversed(ut):
+            if m.get("role") == "user":
+                m["content"] = f"{m.get('content', '')}\n\nAktuell analys:\n{analys}"
+                break
+    return ut
+
+
+SENASTE = {}        # tokenförbrukning i det senaste anropet: {"in", "cache", "ut"} (tomt om leverantören inte anger det)
+
+
+def _anvandning(d):
+    """Plockar tokenräkningen ur svaret. Cacheträffar heter olika hos leverantörerna."""
+    u = d.get("usage") if isinstance(d, dict) else None
+    if not isinstance(u, dict):
+        return {}
+    cache = u.get("prompt_cache_hit_tokens")                       # DeepSeek
+    if cache is None:
+        det = u.get("prompt_tokens_details") or {}                  # OpenAI-formatet (Groq, OpenRouter, Gemini)
+        cache = det.get("cached_tokens") if isinstance(det, dict) else None
+    try:
+        return {"in": int(u.get("prompt_tokens") or 0), "cache": int(cache or 0),
+                "ut": int(u.get("completion_tokens") or 0)}
+    except (TypeError, ValueError):
+        return {}
+
+
 def nyckel_falt(backend):
     """Config-nyckeln för leverantörens API-nyckel."""
     return f"{backend}_api_key"
@@ -342,7 +378,11 @@ def svar(cfg, meddelanden, system):
                   {"model": cfg.get(f"{b}_modell") or MODELLER[b][0],
                    "messages": [{"role": "system", "content": system}] + meddelanden},
                   {"Authorization": f"Bearer {nyckel}"})
+        SENASTE.clear()
+        SENASTE.update(_anvandning(d))
         return d.get("choices", [{}])[0].get("message", {}).get("content") or ""
     d = _post(GRATIS_URL, {"model": cfg.get("gratis_modell") or "openai",
                            "messages": [{"role": "system", "content": system}] + meddelanden}, {})
+    SENASTE.clear()
+    SENASTE.update(_anvandning(d))
     return d.get("choices", [{}])[0].get("message", {}).get("content", "")

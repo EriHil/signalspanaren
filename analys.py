@@ -493,6 +493,11 @@ def _nycklad(z, fs, fc, ruta_s=0.01):
     pr = np.abs(yr[:m * k].reshape(m, k).mean(axis=1)) ** 2
     brus = 10 * np.log10(float(np.median(pr)) + 1e-30)
     nere = int(np.count_nonzero(db - brus <= 4.0))
+    # Nyckling = bärvågen slås på flera gånger. En sändning som börjar eller slutar inom fönstret (ett
+    # flygradioanrop) ger också "på" och "av", men bara en enda på-period – det är inte nyckling.
+    pa = db - brus > 6.0
+    if int(np.count_nonzero(pa[1:] & ~pa[:-1])) + int(pa[0]) < 2:
+        return 0
     if float(np.percentile(db, 90) - np.percentile(db, 10)) >= 10.0 and float(np.percentile(db, 10)) - brus <= 4.0:
         return 2
     if nere >= 2 and float(np.percentile(db, 90)) - brus >= 10.0:
@@ -1753,6 +1758,9 @@ class Analyzer:
         self.kontext = None                    # f_abs -> [(hypotes, poäng, förklaring)], t.ex. flaggor
         self._tal = None
         self._ram3 = deque(maxlen=5)           # modemram över 3 s per steg (None = ingen)
+        # set_target (GUI-tråden) och step (analystråden) får inte gå i varandra: ett steg som pågick vid
+        # ett klick skrev annars tillbaka den gamla signalens kanal över den nya
+        self._las = threading.RLock()
 
     FAM_FONSTER = 5
     FAM_BYT = 3
@@ -1891,6 +1899,10 @@ class Analyzer:
         """auto=True: bw är bara en första gissning – analysen mäter själv signalens bredd.
         flagga=True (med auto): f/bw är en flaggas kanal. Den gäller tills mätningen visar något
         tydligt annat (se _flagga_eller_matt)."""
+        with self._las:
+            self._set_target(f, bw, auto, flagga)
+
+    def _set_target(self, f, bw, auto, flagga):
         self.fit = None
         self.klick = float(f)                  # där användaren klickade (kanalens mitt kan flyttas)
         self._lagbaud = deque(maxlen=6)
@@ -2047,6 +2059,10 @@ class Analyzer:
     def step(self, now=None):
         """Ett analyssteg: mät, jämför med databasen och kör avkodarna på nya samples.
         Returnerar (feat, ny text) eller None om inget nytt finns."""
+        with self._las:
+            return self._step(now)
+
+    def _step(self, now):
         snap = self.tap.snapshot(1.0 if (self.tap.fs or 0) <= 100e3 else 0.4)
         if snap is None:
             return None

@@ -346,6 +346,12 @@ Starta från programmenyn / skrivbordet, eller i terminalen:  signalspanaren
   kalibreringen med Kiwins smalbandsdata (bråkdelar av en Hz) och sparar
   korrigeringen för just den Kiwin (en decimal). RTL-dongelns ppm påverkas
   inte. Mät mot RWM 9,996 MHz.
+  Med en RTL-SDR på VHF finns snabbvalet "DAB (GPS-låst)": programmet söker
+  igenom DAB-banden (174–240 MHz), mäter mittfrekvensen på de starkaste
+  blocken och föreslår korrigering. DAB-sändarna är låsta till GPS, så de är
+  en mycket noggrann referens. Tar 10–15 sekunder; ljudet är tyst under
+  tiden och mottagaren ställs tillbaka efteråt. Från terminalen:
+  signalspanaren --start --kalibrera dab
 
  Sidband (USB/LSB)
   Tal på 160, 80 och 40 m går på LSB, allt annat på USB (30 m och uppåt, 60 m,
@@ -353,6 +359,15 @@ Starta från programmenyn / skrivbordet, eller i terminalen:  signalspanaren
   standard) byter programmet själv när du stämmer till ett annat område. Ett
   sidband du väljer själv gäller tills du lämnar området. Låter talet som
   Kalle Anka eller obegripligt är det nästan alltid fel sidband.
+
+ Läge efter band
+  Med Demodulator → "Automatiskt läge efter band" (på som standard) ställer
+  programmet in modulering och lägets standardbandbredd när du stämmer in i
+  ett band där nästan allt sänds på samma sätt: flygradio 118–137 MHz (AM
+  8 kHz), FM-rundradio (WFM), marin VHF, 2 m FM, PMR446 och LPD433 (NFM),
+  militärflyg 225–380 MHz (AM) och AM-rundradio på lång-, mellan- och
+  kortvåg. Ett läge du väljer själv gäller tills du lämnar bandet.
+  Amatörbanden är blandade och ändras inte.
   AGC attack/decay fungerar som i SDR++ (standard 50 och 5). Lägre decay ger
   mindre brus mellan orden.
 

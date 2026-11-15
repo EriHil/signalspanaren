@@ -31,15 +31,23 @@ APP_NAME = "Signalspanaren"
 APP_ID = "se.eh.Signalspanaren"
 VERSION = "2.12.1"
 
+# Profil (miljövariabeln SIGNALSPANAREN_PROFIL, t.ex. "prov"): en provinstallation bredvid den vanliga får
+# egna mappar för inställningar, loggar och cache, eget program-ID (så att båda kan vara igång samtidigt)
+# och profilens namn i fönstertiteln. Utan variabeln är allt som vanligt.
+PROFIL = "".join(ch for ch in os.environ.get("SIGNALSPANAREN_PROFIL", "").lower() if ch.isascii() and ch.isalnum())[:16]
+_PROFIL_MAPP = "signalspanaren" + (f"-{PROFIL}" if PROFIL else "")
+if PROFIL:
+    APP_ID += "." + PROFIL.capitalize() if PROFIL[0].isalpha() else ".P" + PROFIL
+
 HOME = os.path.expanduser("~")
-STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "signalspanaren")
-CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "signalspanaren")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), _PROFIL_MAPP)
+CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), _PROFIL_MAPP)
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(STATE_DIR, "signalspanaren.log")
 STDERR_FILE = os.path.join(STATE_DIR, "stderr.log")
 REPORT_FILE = os.path.join(STATE_DIR, "felrapport.txt")
 CONF_FILE = os.path.join(CONF_DIR, "config.json")
-CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")), "signalspanaren")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")), _PROFIL_MAPP)
 WEBRX_CACHE = os.path.join(CACHE_DIR, "webbmottagare.json")
 CSS_FILE = os.path.join(CONF_DIR, "style.css")
 
@@ -72,6 +80,8 @@ def migrate_old_name():
     """Flyttar inställningar, bokmärken, loggar och cache från Radiospanaren-mapparna (före 2.8.0)
     till Signalspanaren-mapparna – bara om de nya inte finns än. Returnerar vad som flyttades."""
     moved = []
+    if PROFIL:
+        return moved                # en profil ska aldrig ta över den gamla installationens mappar
     for new in (CONF_DIR, STATE_DIR, CACHE_DIR):
         old = os.path.join(os.path.dirname(new), OLD_NAME)
         if os.path.isdir(old) and not os.path.exists(new):
@@ -238,6 +248,8 @@ import datetime
 import csv
 from collections import deque
 import ai
+import dsd
+import tetra
 
 try:
     import numpy as np
@@ -252,6 +264,9 @@ try:
     import webbmottagare
     import dspfilter
     import flaggor
+    import signatur
+    import pejl_tdoa
+    import dabkal
 except ImportError as _e:  # pragma: no cover
     setup_logging()
     log.critical("Saknar Python-paket: %s. Installera med: sudo dnf install python3-numpy python3-scipy", _e)
@@ -268,8 +283,8 @@ AF = 48000              # ljudsamplingstakt
 BIN_HZ = SR / FFT_N
 CW_TONE = 700.0
 
-MODES = ["WFM", "NFM", "AM", "USB", "LSB", "CW"]
-DEFAULT_BW = {"WFM": 180000, "NFM": 12500, "AM": 8000, "USB": 2700, "LSB": 2700, "CW": 500}
+MODES = ["WFM", "NFM", "AM", "USB", "LSB", "CW", "DIG", "TETRA"]   # DIG = digitalt tal via DSD-FME (dsd.py), TETRA = tetra.py
+DEFAULT_BW = {"WFM": 180000, "NFM": 12500, "AM": 8000, "USB": 2700, "LSB": 2700, "CW": 500, "DIG": 12500, "TETRA": 25000}
 FILTER_STEPS = {
     "WFM": [50000, 100000, 150000, 180000, 200000, 250000],
     "NFM": [5000, 7500, 10000, 12500, 15000, 20000, 25000],
@@ -277,6 +292,8 @@ FILTER_STEPS = {
     "USB": [1500, 1800, 2100, 2400, 2700, 3000, 3300],
     "LSB": [1500, 1800, 2100, 2400, 2700, 3000, 3300],
     "CW": [250, 500, 750, 1000, 1500, 2400],
+    "DIG": [6250, 10000, 12500, 15000],
+    "TETRA": [25000],
 }
 # Sidband för SSB: LSB är brukligt för tal på amatörbanden under 10 MHz (160/80/40 m), utom i
 # smalbandiga data-/FT8-delar och på 60 m. Allt annat – 30 m och uppåt, flyg, sjöfart, militärt,
@@ -297,11 +314,39 @@ def ssb_zone(f):
     return "USB", "usb"
 
 
+# Band där i stort sett all trafik har samma modulering: (start, stopp, läge, namn) i Hz, första träffen
+# gäller. När man stämmer in i ett sådant band ställs läget och lägets standardbandbredd in automatiskt
+# (Demodulator → "Automatiskt läge efter band"). Amatörbanden och övrig kortvåg är blandade (CW, SSB,
+# data) och står inte med – där sköter "Automatiskt sidband" USB/LSB.
+BAND_LAGEN = [
+    (148.5e3, 283.5e3, "AM", "LV-rundradio"), (526.5e3, 1606.5e3, "AM", "MV-rundradio"),
+    (5.9e6, 6.2e6, "AM", "rundradio 49 m"), (7.2e6, 7.45e6, "AM", "rundradio 41 m"),
+    (9.4e6, 9.9e6, "AM", "rundradio 31 m"), (11.6e6, 12.1e6, "AM", "rundradio 25 m"),
+    (13.57e6, 13.87e6, "AM", "rundradio 22 m"), (15.1e6, 15.8e6, "AM", "rundradio 19 m"),
+    (17.48e6, 17.9e6, "AM", "rundradio 16 m"), (21.45e6, 21.85e6, "AM", "rundradio 13 m"),
+    (87.5e6, 108.0e6, "WFM", "FM-rundradio"),
+    (118.0e6, 137.0e6, "AM", "flygradio"),
+    (144.5e6, 146.0e6, "NFM", "2 m FM"),
+    (156.0e6, 162.05e6, "NFM", "marin VHF"),
+    (225.0e6, 380.0e6, "AM", "militärflyg"),
+    (433.05e6, 434.79e6, "NFM", "LPD433"),
+    (446.0e6, 446.2e6, "NFM", "PMR446"),
+]
+
+
+def band_lage(f):
+    """(läge, namn) för ett band med en enda vanlig modulering, annars None."""
+    for a, b, lage, namn in BAND_LAGEN:
+        if a <= f < b:
+            return lage, namn
+    return None
+
+
 # AGC-förval: (namn, decay i 1/s). FAST/MID/SLOW ≈ tidskonstanter 0,3/2/6 s.
 AGC_PRESETS = [("SDR++ (τ 0,2 s)", 5.0), ("FAST (0,3 s)", 1 / 0.3), ("MID (2 s)", 0.5), ("SLOW (6 s)", 1 / 6),
                ("Eget", None)]
 
-DEFAULT_STEP = {"WFM": 100000, "NFM": 12500, "AM": 5000, "USB": 100, "LSB": 100, "CW": 10}
+DEFAULT_STEP = {"WFM": 100000, "NFM": 12500, "AM": 5000, "USB": 100, "LSB": 100, "CW": 10, "DIG": 12500, "TETRA": 12500}
 STEPS = [0, 10, 100, 1000, 5000, 9000, 10000, 12500, 25000, 100000]
 STEP_NAMES = ["Auto", "10 Hz", "100 Hz", "1 kHz", "5 kHz", "9 kHz", "10 kHz", "12,5 kHz", "25 kHz", "100 kHz"]
 # Förval för intervallskanning: namn, start, stopp (MHz), kanalsteg (kHz), modulering
@@ -361,7 +406,7 @@ BOOKMARK_VERSION = 2
 DEFAULT_CONF = {
     "source": "rtl", "tcp_addr": "127.0.0.1:1234", "kiwi_addr": "", "webrx_own": [], "my_pos": "", "auto_gain": True, "gain": 30.0, "ppm": 0,
     "agc_attack": 50.0, "agc_decay": 5.0,
-    "kiwi_auto_gain": True, "kiwi_gain": 65.0, "auto_sideband": True, "flaggor_kiwi": True, "flaggor_visa": True, "flaggor_ref": True,
+    "kiwi_auto_gain": True, "kiwi_gain": 65.0, "auto_sideband": True, "auto_band": True, "flaggor_kiwi": True, "flaggor_visa": True, "flaggor_ref": True,
     "dsp_shape": "SHARP", "pbt_lo": 0.0, "pbt_hi": 0.0, "nb_on": False, "nb_level": 50, "nb_depth": 8,
     "nb_width": 20, "nr_on": False, "nr_level": 6, "anotch_on": False, "mnotch_on": False,
     "mnotch_freq": 1000.0, "mnotch_width": "M", "tone_hpf": 0, "tone_lpf": 0, "tone_bass": 0, "tone_treble": 0,
@@ -372,7 +417,7 @@ DEFAULT_CONF = {
     "scan_step_khz": 12.5, "scan_hold": 2.0, "scan_max_listen": 0.0, "scan_dwell_ms": 300, "det_thresh": 12.0,
     "det_enabled": True, "auto_rec": False, "web_enabled": False, "web_port": 8073,
     "web_public": False, "iq_format": 0, "play_file": "", "play_speed": 0, "play_loop": False,
-    "play_override": {}, "lockout": [], "bookmarks": DEFAULT_BOOKMARKS, "window": None, "window_max": False, "skarm_lage": "auto", "skala_anpassa": False, "sidebar_width": 330,
+    "play_override": {}, "lockout": [], "bookmarks": DEFAULT_BOOKMARKS, "window": None, "window_max": False, "skarm_lage": "auto", "skala_anpassa": False, "dsd_system": "auto", "sidebar_width": 330,
 }
 
 COLORMAPS = {
@@ -875,10 +920,15 @@ class SimSource(BaseSource):
             (131.725e6, "ACARS", 0.05), (161.975e6, "AIS", 0.08), (162.025e6, "AIS5", 0.06),
             (144.8e6, "APRS", 0.08)]
 
+    DAB_F = 225.648e6          # simulerat DAB-block (kanal 12B) för frekvenskalibreringen
+    DAB_FEL_PPM = 15.0         # simulatorns "kristallfel": blocket syns så här mycket för högt vid ppm 0
+
     def open(self):
         self.n0 = 0
         self.t_next = time.monotonic()
         self.rng = np.random.default_rng()
+        self.ppm = getattr(self, "ppm", 0.0)
+        self._dab = None
         # Morsekod "CQ" som på/av-mönster
         code = {"C": "-.-.", "Q": "--.-"}
         pat = []
@@ -924,11 +974,32 @@ class SimSource(BaseSource):
             (100.62e6, np.concatenate((V.make_dmr(48000, bursts=60), silence)), 0.05),
         ]
         self._lowcache = {}
-        self._take()
+        p = self._take()
+        if "ppm" in p:
+            self.ppm = float(p["ppm"] or 0.0)
         log.info("Simulatorn startad")
 
+    def _dab_block(self):
+        """DAB-blocket som det ser ut i mottagarfönstret, eller None när det ligger utanför."""
+        f = self.DAB_F * (1 + (self.DAB_FEL_PPM + self.ppm) * 1e-6)
+        fo = f - self.center
+        if abs(fo) > SR / 2 + 760e3:
+            return None
+        if self._dab is None:               # ramen vid dubbla takten, så att den kan flyttas utan att vikas
+            self._dab = {"ram": dabkal.make_ram() * np.float32(0.04),
+                         "dec": dspfilter.Decimator(firwin(47, 760e3, fs=2 * SR), 2), "key": None}
+        d = self._dab
+        if d["key"] != fo:
+            d["key"] = fo
+            d["car"] = np.exp(2j * np.pi * fo * np.arange(2 * BLOCK) / (2 * SR)).astype(np.complex64)
+        i = (2 * self.n0 + np.arange(2 * BLOCK)) % len(d["ram"])
+        ph = np.complex64(np.exp(2j * np.pi * ((fo * self.n0 / SR) % 1.0)))
+        return d["dec"](d["ram"][i] * (d["car"] * ph))
+
     def read(self):
-        self._take()
+        p = self._take()
+        if "ppm" in p:
+            self.ppm = float(p["ppm"] or 0.0)
         self.t_next += BLOCK / SR
         d = self.t_next - time.monotonic()
         if d > 0:
@@ -1007,6 +1078,9 @@ class SimSource(BaseSource):
             y = sig[i] * (1 - fr) + sig[(i + 1) % L] * fr
             ph = np.complex64(np.exp(2j * np.pi * ((fo * self.n0 / SR) % 1.0)))
             x += y * car * ph
+        db = self._dab_block()
+        if db is not None:
+            x += db
         self.n0 += BLOCK
         return x.astype(np.complex64), self.center, None
 
@@ -1124,6 +1198,12 @@ class Engine:
         self.running = False
         self.spec_q = deque(maxlen=32)
         self.decoders = None        # avkodare.DecoderHub
+        self.dsd = None             # dsd.DsdFme – igång bara i läget DIG
+        self.dsd_system = "auto"
+        self._dsd_retry = 0.0
+        self._dsd_fel_sagt = None
+        self.tetra = None           # tetra.Mottagare – igång bara i läget TETRA
+        self._tetra_f = None
         self.analyzer = None        # analys.Analyzer (signalanalysfliken)
         self.view_zoom = 1          # sätts av GUI: zoomfaktor för visningen
         self.view_center = None     # sätts av GUI: mittfrekvens för zoomad visning
@@ -1180,6 +1260,44 @@ class Engine:
             self.thread.join(timeout=6)
         self.thread = None
 
+    def _tetra_stop(self):
+        t, self.tetra = self.tetra, None
+        if t is not None:
+            t.stop()
+
+    def _tetra_block(self, y, f, n_ut):
+        """Läget TETRA: kanalens IQ (384 kHz) till tetra.Mottagare, avkodat tal tillbaka."""
+        if self.tetra is None or self._tetra_f is None or abs(f - self._tetra_f) > 100:
+            self._tetra_stop()                      # ny frekvens = ny bärvåg: börja om med tom status
+            self._tetra_f = f
+            self.tetra = tetra.Mottagare(FS1, on_event=lambda l: self.on_event and self.on_event("tetra", l))
+        self.tetra.feed(y)
+        return self.tetra.read(n_ut)
+
+    def _dsd_stop(self):
+        d, self.dsd = self.dsd, None
+        if d is not None:
+            d.stop()
+
+    def _dsd_block(self, disk):
+        """Läget DIG: skickar diskriminatorsignalen till DSD-FME och hämtar lika mycket avkodat tal."""
+        d = self.dsd
+        if d is None or d.system != self.dsd_system or (not d.igang and time.monotonic() > self._dsd_retry):
+            self._dsd_stop()
+            self._dsd_retry = time.monotonic() + 5.0
+            d = self.dsd = dsd.DsdFme(self.dsd_system,
+                                      on_event=lambda l: self.on_event and self.on_event("dsd", l))
+            if not d.start() and d.fel != self._dsd_fel_sagt:
+                self._dsd_fel_sagt = d.fel
+                log.error("Digitalt tal: %s", d.fel)
+                if self.on_event:
+                    self.on_event("dsd_fel", d.fel)
+        if not d.igang:
+            return np.zeros(len(disk), np.float32)
+        self._dsd_fel_sagt = None
+        d.feed(disk)
+        return d.read(len(disk))
+
     def reset_squelch(self):
         """Anropas vid frekvensbyte: squelch får inte ärva läget från förra frekvensen."""
         self.sq_open = False
@@ -1204,6 +1322,19 @@ class Engine:
         with self.sink_lock:
             if s in self.sinks:
                 self.sinks.remove(s)
+
+    def grab_iq(self, n, hoppa=2):
+        """Begär n sampel rå IQ från en och samma mittfrekvens (frekvenskalibrering mot DAB). De första
+        blocken efter en omstämning hoppas över (tunern svänger in). Hämta med grab_result()."""
+        self._grab = {"need": int(n), "parts": [], "have": 0, "c": None, "skip": int(hoppa), "klar": None}
+
+    def grab_result(self):
+        """(sampel, mittfrekvens) när begäran är klar, annars None."""
+        g = getattr(self, "_grab", None)
+        if g is None or g["klar"] is None:
+            return None
+        self._grab = None
+        return g["klar"], g["c"]
 
     def reset_peak(self):
         with self.avg_lock:
@@ -1406,6 +1537,8 @@ class Engine:
             except Exception:
                 log.exception("Fel när källan stängdes")
             self.running = False
+            self._dsd_stop()
+            self._tetra_stop()
             self.stop_wav()
             self.stop_iq()
             log.info("Mottagning stoppad")
@@ -1499,6 +1632,20 @@ class Engine:
                         if self.on_event:
                             self.on_event("iq_error", str(ex))
 
+        g = getattr(self, "_grab", None)
+        if g is not None and g["klar"] is None and abs(c - self.center) <= 1:
+            if g["c"] is not None and abs(c - g["c"]) > 1:
+                g["parts"], g["have"], g["skip"] = [], 0, 2          # omstämd under tiden: börja om
+            g["c"] = c
+            if g["skip"] > 0:
+                g["skip"] -= 1
+            else:
+                g["parts"].append(np.array(x, np.complex64))
+                g["have"] += len(x)
+                if g["have"] >= g["need"]:
+                    g["klar"] = np.concatenate(g["parts"])[:g["need"]]
+                    g["parts"] = []
+
         # ADC-överstyrning (8-bitars I/Q från RTL-SDR/rtl_tcp som slår i taket vid 0/255)
         if raw is not None and getattr(raw, "dtype", None) == np.uint8 and len(raw):
             cl = float(np.mean((raw[::64] <= 1) | (raw[::64] >= 254)))
@@ -1577,6 +1724,10 @@ class Engine:
         # Demodulering
         if self._filt_key != self._filter_key(mode, bw):
             self._rebuild(mode, bw)
+        if mode != "DIG" and self.dsd is not None:
+            self._dsd_stop()
+        if mode != "TETRA" and self.tetra is not None:
+            self._tetra_stop()
         w = -2 * np.pi * off / SR
         y = x * (self._rotator(w, BLOCK) * np.complex64(np.exp(1j * self._ph)))
         self._ph = (self._ph + w * BLOCK) % (2 * np.pi)
@@ -1590,6 +1741,8 @@ class Engine:
             d, self.zd = lfilter(self.bde, self.ade, d, zi=self.zd)
             a, self.zw = lfilter(self.hw, 1.0, d, zi=self.zw)
             a = a[::D2] * (0.7 / (2 * np.pi * 75e3 / FS1))
+        elif mode == "TETRA":
+            a = self._tetra_block(y, c + off, len(y) // D2)
         else:
             y = self.dec2(y)
             if mode == "CW":
@@ -1598,7 +1751,11 @@ class Engine:
                 y = y * np.exp(1j * (self._ph_bfo + wb * m))
                 self._ph_bfo = (self._ph_bfo + wb * len(y)) % (2 * np.pi)
             y = self.cfir.process(y)
-            if mode == "NFM":
+            if mode == "DIG":
+                prev = np.concatenate(([self._last], y[:-1]))
+                self._last = y[-1]
+                a = self._dsd_block(np.angle(y * np.conj(prev)))     # rå diskriminator in, avkodat tal ut
+            elif mode == "NFM":
                 prev = np.concatenate(([self._last], y[:-1]))
                 self._last = y[-1]
                 a = np.angle(y * np.conj(prev)) * (0.6 / (2 * np.pi * 5000 / AF))
@@ -1606,18 +1763,19 @@ class Engine:
                 a = np.abs(y)
             else:
                 a = y.real
-            t = self.tone
-            self.tonec.configure(t["hpf"], t["lpf"], t["bass"], t["treble"], self._default_hp)
-            a = self.tonec.process(a)
-            if mode in ("NFM", "AM"):
-                self._activity(a)
-            if self.mnotch_on:
-                self.mnotch.configure(self.mnotch_freq, self.mnotch_width)
-                a = self.mnotch.process(a)
-            a = self.snr_proc.process(a)            # brusreducering / auto-notch (gör inget när de är av)
-            if mode != "NFM":
-                a = self._agc(a)
-        if not self.sq_open:
+            if mode != "DIG":
+                t = self.tone
+                self.tonec.configure(t["hpf"], t["lpf"], t["bass"], t["treble"], self._default_hp)
+                a = self.tonec.process(a)
+                if mode in ("NFM", "AM"):
+                    self._activity(a)
+                if self.mnotch_on:
+                    self.mnotch.configure(self.mnotch_freq, self.mnotch_width)
+                    a = self.mnotch.process(a)
+                a = self.snr_proc.process(a)            # brusreducering / auto-notch (gör inget när de är av)
+                if mode != "NFM":
+                    a = self._agc(a)
+        if not self.sq_open and mode not in ("DIG", "TETRA"):    # digitalt tal styrs av synken, inte av bärvågsnivån
             a = a * 0.0
         pcm = (np.clip(a * self.volume, -1, 1) * 32767).astype("<i2").tobytes()
 
@@ -1626,11 +1784,17 @@ class Engine:
             if self.sq_open:
                 self._auto_closed_blocks = 0
                 if not self.rec_wav:
-                    path = os.path.join(rec_dir(), f"auto_{datetime.datetime.now():%Y%m%d-%H%M%S}_"
-                                                   f"{(c + off) / 1e6:.4f}MHz_{mode}.wav")
-                    self.start_wav(path)
-                    if self.on_event:
-                        self.on_event("rec_auto_start", path)
+                    try:
+                        path = os.path.join(rec_dir(), f"auto_{datetime.datetime.now():%Y%m%d-%H%M%S}_"
+                                                       f"{(c + off) / 1e6:.4f}MHz_{mode}.wav")
+                        self.start_wav(path)
+                        if self.on_event:
+                            self.on_event("rec_auto_start", path)
+                    except OSError as ex:
+                        log.error("Automatisk inspelning kunde inte startas: %s", ex)
+                        self.auto_rec = False
+                        if self.on_event:
+                            self.on_event("rec_error", str(ex))
             elif self.rec_wav and self.rec_wav_path and os.path.basename(self.rec_wav_path).startswith("auto_"):
                 self._auto_closed_blocks += 1
                 if self._auto_closed_blocks > 47:  # ~2 s
@@ -1641,7 +1805,17 @@ class Engine:
         if self.rec_wav:
             with self.rec_lock:
                 if self.rec_wav:
-                    self.rec_wav.writeframes(pcm)
+                    try:
+                        self.rec_wav.writeframes(pcm)
+                    except OSError as ex:            # t.ex. full disk: stoppa inspelningen, inte mottagningen
+                        log.error("Ljudinspelningen stoppades: %s", ex)
+                        w_, self.rec_wav, self.rec_wav_path = self.rec_wav, None, None
+                        try:
+                            w_.close()
+                        except Exception:
+                            pass
+                        if self.on_event:
+                            self.on_event("rec_error", str(ex))
         with self.sink_lock:
             sinks = list(self.sinks)
         for s in sinks:
@@ -1876,7 +2050,7 @@ input{background:#0d1014;color:#dde3ea;border:1px solid #3a4350;border-radius:6p
 <span id="modes"></span><button id="play">▶ Lyssna</button><span id="lvl"></span></div>
 <canvas id="sp" height="160"></canvas><canvas id="wf" height="420"></canvas><audio id="au"></audio>
 <script>
-const M=["WFM","NFM","AM","USB","LSB","CW"];let st=null;
+const M=["WFM","NFM","AM","USB","LSB","CW","DIG","TETRA"];let st=null;
 const sp=document.getElementById('sp'),wf=document.getElementById('wf'),sc=sp.getContext('2d'),wc=wf.getContext('2d');
 const row=document.createElement('canvas');row.width=1024;row.height=1;const rc=row.getContext('2d');const img=rc.createImageData(1024,1);
 const stops=[[0,[0,0,10]],[.15,[0,0,90]],[.35,[0,90,220]],[.55,[0,220,200]],[.7,[240,230,0]],[.85,[255,60,0]],[1,[255,255,255]]];
@@ -2143,6 +2317,21 @@ def run_gui(args):
             self._flag_hits = []
             self._drag_moved = False
             self._drag_c = None
+            # färdig vattenfallsbild i skärmens bredd (rader × W, ARGB). Att räkna om alla 600 rader vid
+            # varje ritning tog 14–23 ms; nu räknas bara den nya raden
+            self._wfc = None
+            self._wfc_key = None
+            self._wfc_lut = None
+
+        def _wf_cache(self, W, starts, outside):
+            key = (W, self.win.wf_center, self.wf_span)
+            if self._wfc is None or key != self._wfc_key or self._wfc_lut is not self.lut:
+                img = np.maximum.reduceat(self.wf, starts, axis=1)
+                img[:, outside] = 0
+                self._wfc = np.ascontiguousarray(self.lut[img])
+                self._wfc_key, self._wfc_lut = key, self.lut
+                self._wfc_starts, self._wfc_outside = starts, outside
+            return self._wfc
 
         def _set_mouse(self, m):
             self.mouse = m
@@ -2155,6 +2344,7 @@ def run_gui(args):
                 self.wf_span = span
                 w.wf_center = c
                 self.disp = None
+                self._wfc = None
             if w.wf_center != c:
                 delta = int(round((c - w.wf_center) / (self.wf_span / FFT_N)))
                 if abs(delta) >= FFT_N:
@@ -2167,11 +2357,19 @@ def run_gui(args):
                     self.wf[:, :-delta] = 0
                 w.wf_center = c
                 self.disp = None
+                self._wfc = None
             lo, hi = w.conf["db_min"], w.conf["db_max"]
             q = np.clip((db - lo) * (255.0 / max(1.0, hi - lo)), 0, 255).astype(np.uint8)
             if to_waterfall:
                 self.wf[1:] = self.wf[:-1]
                 self.wf[0] = q
+                if self._wfc is not None and self._wfc_lut is self.lut:
+                    row = np.maximum.reduceat(q, self._wfc_starts)
+                    row[self._wfc_outside] = 0
+                    self._wfc[1:] = self._wfc[:-1]
+                    self._wfc[0] = self.lut[row]
+                else:
+                    self._wfc = None
             self.disp = db.copy() if self.disp is None else self.disp * 0.5 + db * 0.5
 
         def view(self):
@@ -2286,9 +2484,7 @@ def run_gui(args):
 
             # Vattenfall
             rows = int(min(self.WF_ROWS, max(1, wf_h)))
-            img = np.maximum.reduceat(self.wf[:rows], starts, axis=1)
-            img[:, outside] = 0
-            rgba = np.ascontiguousarray(self.lut[img])
+            rgba = self._wf_cache(W, starts, outside)[:rows]
             surf = cairo.ImageSurface.create_for_data(memoryview(rgba), cairo.FORMAT_ARGB32, W, rows, W * 4)
             cr.save()
             cr.rectangle(0, wf_y, W, wf_h)
@@ -2296,7 +2492,10 @@ def run_gui(args):
             cr.translate(0, wf_y)
             cr.scale(1, wf_h / rows)
             cr.set_source_surface(surf, 0, 0)
-            cr.get_source().set_filter(cairo.FILTER_NEAREST)
+            try:
+                cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+            except Exception:
+                pass
             cr.paint()
             cr.restore()
 
@@ -2353,8 +2552,18 @@ def run_gui(args):
 
             # Spektrumkurva
             if self.disp is not None:
-                v = np.maximum.reduceat(self.disp, starts)
+                # Mjukare/detaljrikare kurva: interpolera spektrum vid varje pixelkolumn.
+                kf_line = np.clip(kf[:-1], 0, FFT_N - 1)
+                k0 = np.floor(kf_line).astype(np.int64)
+                k1 = np.minimum(k0 + 1, FFT_N - 1)
+                frac = kf_line - k0
+                v = self.disp[k0] * (1.0 - frac) + self.disp[k1] * frac
+                v = np.where(outside, dbmin, v)
                 yv = sy + np.clip((dbmax - v) / rng, 0, 1) * spec_h
+                try:
+                    cr.set_antialias(cairo.ANTIALIAS_BEST)
+                except Exception:
+                    pass
                 cr.move_to(0, sy + spec_h)
                 for i in range(W):
                     if not outside[i]:
@@ -2368,6 +2577,11 @@ def run_gui(args):
                 cr.fill_preserve()
                 cr.set_source_rgb(*S["line"][:3])
                 cr.set_line_width(1.2)
+                try:
+                    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                except Exception:
+                    pass
                 cr.stroke()
 
             # Bandplan
@@ -3866,6 +4080,7 @@ def run_gui(args):
             self.lo_db, self.hi_db = None, None
             self.top_db = None
             self.zoom = 1.0
+            self.sens_db = 0.0   # separat känslighet för visning i analysfönstret
             self.mouse = None
             self.set_draw_func(self.on_draw)
             g = Gtk.GestureClick(button=1)
@@ -3895,13 +4110,16 @@ def run_gui(args):
                 self.fs, self.bw = fs, bw
                 self.lo_db = None
                 self.top_db = None
+            sens = float(getattr(self, "sens_db", 0.0))
+            db = np.asarray(db)
+            # Auto-nivå följer råsignal; sens_db påverkar bara visningen.
             fl, pk = float(np.median(db)), float(np.percentile(db, 99.5))
             if self.lo_db is None:
                 self.lo_db, self.hi_db = fl - 4, max(pk, fl + 25)
             else:
                 self.lo_db = self.lo_db * 0.85 + (fl - 4) * 0.15
                 self.hi_db = self.hi_db * 0.85 + max(pk, fl + 25) * 0.15
-            q = np.clip((db - self.lo_db) * (255.0 / max(1.0, self.hi_db - self.lo_db)), 0, 255).astype(np.uint8)
+            q = np.clip(((db + sens) - self.lo_db) * (255.0 / max(1.0, self.hi_db - self.lo_db)), 0, 255).astype(np.uint8)
             self.wf[1:] = self.wf[:-1]
             self.wf[0] = q
             self.spec = db if self.spec is None else self.spec * 0.4 + db * 0.6
@@ -3930,6 +4148,20 @@ def run_gui(args):
             self.zoom = float(np.clip(self.zoom * (1.25 if dy > 0 else 0.8), 0.15, 4.0))
             self.queue_draw()
             return True
+
+        def adj_zoom_factor(self, factor):
+            self.zoom = float(np.clip(self.zoom * float(factor), 0.15, 4.0))
+            self.queue_draw()
+
+        def adj_sens(self, delta_db):
+            delta_db = float(delta_db)
+            self.sens_db = float(np.clip(float(getattr(self, "sens_db", 0.0)) + delta_db, -30.0, 30.0))
+            # Töm visningshistorik så känslighetsändringen syns direkt
+            # (vattenfall/kurva kvantiseras vid mottagning).
+            self.wf[:] = 0
+            self.spec = None
+            self.lo_db = self.hi_db = self.top_db = None
+            self.queue_draw()
 
         def on_draw(self, area, cr, W, H, *_):
             S = self.panel.win.skin()
@@ -3971,11 +4203,21 @@ def run_gui(args):
             cr.set_source_rgb(*S["spec_bg"][:3])
             cr.rectangle(0, 0, W, spec_h)
             cr.fill()
-            if self.spec is not None:
-                v = self.spec[cols]
-                top = max(self.hi_db + 3, self.top_db if self.top_db is not None else -1e9)
+            if self.spec is not None and self.lo_db is not None and self.hi_db is not None:
+                # Mjukare kurva: interpolera mellan spektrumbins.
+                sens = float(getattr(self, "sens_db", 0.0))
+                kf_line = np.linspace(k0, k1 - 1e-6, W)
+                k0i = np.floor(kf_line).astype(np.int64)
+                k1i = np.minimum(k0i + 1, N - 1)
+                frac = kf_line - k0i
+                v = self.spec[k0i] * (1.0 - frac) + self.spec[k1i] * frac + sens
+                top = max(self.hi_db + 3, self.top_db if getattr(self, "top_db", None) is not None else -1e9)
                 rng = max(1.0, top - (self.lo_db - 3))
                 yv = np.clip((top - v) / rng, 0, 1) * spec_h
+                try:
+                    cr.set_antialias(cairo.ANTIALIAS_BEST)
+                except Exception:
+                    pass
                 cr.move_to(0, spec_h)
                 for i in range(W):
                     cr.line_to(i, yv[i])
@@ -3988,6 +4230,11 @@ def run_gui(args):
                 cr.fill_preserve()
                 cr.set_source_rgb(*S["line"][:3])
                 cr.set_line_width(1.1)
+                try:
+                    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                except Exception:
+                    pass
                 cr.stroke()
             # axel
             cr.set_source_rgb(*S["axis_bg"][:3])
@@ -4218,6 +4465,10 @@ def run_gui(args):
         def _curve(cr, x, y, x0, y0, w, h, col, fill=True, ymin=None):
             if len(x) < 2:
                 return
+            try:
+                cr.set_antialias(cairo.ANTIALIAS_BEST)
+            except Exception:
+                pass
             lo = float(np.min(y)) if ymin is None else ymin
             hi = float(np.max(y))
             rng = max(1e-9, hi - lo)
@@ -4234,6 +4485,11 @@ def run_gui(args):
                 cr.fill_preserve()
             cr.set_source_rgba(*col, 0.95)
             cr.set_line_width(1.2)
+            try:
+                cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            except Exception:
+                pass
             cr.stroke()
 
     _GRAY = (0xFF000000 | (np.arange(256, dtype=np.uint32) * 0x010101)).astype(np.uint32)
@@ -4329,6 +4585,8 @@ def run_gui(args):
             self.an = win.analyzer
             self.last = None
             self._rid = -1
+            self._sig_info = None
+            self._sig_match = None
             self._kand_shown = None
             self._kand_hist = []
             self.text_t = 0
@@ -4382,6 +4640,31 @@ def run_gui(args):
             b = Gtk.Button(icon_name="edit-copy-symbolic")
             b.set_tooltip_text("Kopiera mätvärden och klartext")
             b.connect("clicked", lambda *_: self.copy())
+            tb.append(b)
+            # Zoom och känslighet för visningen i analysfönstret (separat från huvudvyn)
+            bz = Gtk.Button(icon_name="zoom-out-symbolic")
+            bz.set_tooltip_text("Zooma ut analysvyn")
+            bz.connect("clicked", lambda *_: self._adj_mini_zoom(1.25))
+            tb.append(bz)
+            bz = Gtk.Button(icon_name="zoom-in-symbolic")
+            bz.set_tooltip_text("Zooma in analysvyn")
+            bz.connect("clicked", lambda *_: self._adj_mini_zoom(0.8))
+            tb.append(bz)
+            bs = Gtk.Button(label="K−")
+            bs.set_tooltip_text("Sänk visningskänslighet (analysvyn)")
+            bs.connect("clicked", lambda *_: self._adj_mini_sens(-3.0))
+            tb.append(bs)
+            bs = Gtk.Button(label="K+")
+            bs.set_tooltip_text("Höj visningskänslighet (analysvyn)")
+            bs.connect("clicked", lambda *_: self._adj_mini_sens(3.0))
+            tb.append(bs)
+            b = Gtk.Button(label="Spara sign.")
+            b.set_tooltip_text("Spara operativ sändarsignatur från aktuell analys")
+            b.connect("clicked", lambda *_: self.save_signature())
+            tb.append(b)
+            b = Gtk.Button(label="Signaturer")
+            b.set_tooltip_text("Visa/jämför sparade sändarsignaturer")
+            b.connect("clicked", lambda *_: self.manage_signatures())
             tb.append(b)
             self.detach_btn = Gtk.Button(icon_name="window-new-symbolic")
             self.detach_btn.set_tooltip_text("Visa analysen i ett eget fönster")
@@ -4477,6 +4760,11 @@ def run_gui(args):
             self.kand.add_css_class("analys-ram")
             self.kand.set_markup("<b>Signaltyp</b>\n–")
             typbox.append(self.kand)
+            self.sig_lbl = Gtk.Label(xalign=0, wrap=True, selectable=True,
+                                     label="Signatur: – (operativ; KiwiSDR ej hårdvaru-ID)")
+            self.sig_lbl.add_css_class("dim-label")
+            self.sig_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            typbox.append(self.sig_lbl)
             self.klassa_btn = Gtk.Button(label="✎ Redigera …")
             self.klassa_btn.set_tooltip_text("Spara din egen bedömning som en flagga på frekvensen – den visas sedan "
                                              "som signaltyp i stället för analysens gissning")
@@ -4723,6 +5011,21 @@ def run_gui(args):
             if self.an.tap.target is None:
                 self.follow_tuned()
 
+        def _adj_mini_zoom(self, factor):
+            m = getattr(self, "mini", None)
+            if m is not None:
+                m.adj_zoom_factor(factor)
+
+        def _adj_mini_sens(self, delta_db):
+            m = getattr(self, "mini", None)
+            if m is not None:
+                m.adj_sens(delta_db)
+                # Visa aktuell känslighet kort i status/rubrik? Behåll enkelt.
+                try:
+                    self.win.toast(f"Analysvy känslighet: {m.sens_db:+.0f} dB", 1)
+                except Exception:
+                    pass
+
         def listen(self):
             r = self.last
             f = (r or {}).get("f_abs") or self.an.tap.target
@@ -4748,6 +5051,233 @@ def run_gui(args):
             else:
                 self.win.tune(f, m)
 
+        # ── sändarsignatur (operativ) ──
+        def _sig_ctx(self):
+            w = self.win
+            e = w.engine
+            src = getattr(e, "source", None)
+            f = (self.last or {}).get("f_abs") or self.an.tap.target or w.freq
+            return {
+                "source": src,
+                "freq_hz": float(f) if f else None,
+                "mode": getattr(e, "mode", None),
+                "bw_hz": getattr(e, "bw", None),
+            }
+
+        def _sig_spec(self):
+            try:
+                sp = getattr(getattr(self, "mini", None), "spec", None)
+                return sp
+            except Exception:
+                return None
+
+        def _update_signature(self, r):
+            db = getattr(self.win, "signatur", None)
+            lbl = getattr(self, "sig_lbl", None)
+            if db is None or lbl is None:
+                return
+            try:
+                ig = getattr(self, "_sig_ig", None)
+                if ig is None or ig.db is not db:
+                    ig = self._sig_ig = signatur.Igenkanning(db)
+                nyckel = round(getattr(self.an, "klick", None) or self.an.tap.target or 0)
+                if nyckel != getattr(self, "_sig_nyckel", None):
+                    self._sig_nyckel = nyckel          # nytt analysmål: börja om
+                    ig.nollstall()
+                ctx = self._sig_ctx()
+                lage, sig = ig.steg(r, ctx=ctx, spec=self._sig_spec())
+                m = sig.get("match")
+                self._sig_info = sig
+                self._sig_matches = [m] if m else []
+                self.win._last_sig = sig
+                rel = sig.get("reliability") or "operativ"
+                warn = "via KiwiSDR: känner igen sändningen, inte sändarens hårdvara" if "kiwi" in rel \
+                    else "operativ signatur"
+                if m:
+                    txt = f"Signatur: {m['name']} · ID {m.get('sig_id') or '–'} · {warn}"
+                elif lage == "mater":
+                    txt = "Signatur: mäter …"
+                else:
+                    txt = "Signatur: ingen sparad sändare känns igen här"
+                if txt != lbl.get_text():
+                    lbl.set_text(txt)
+                # likheten varierar från steg till steg – den står i verktygstipset, inte i raden
+                tips = (f"Likhet {int(round(m['score'] * 100))} %" + (f", {m['df_hz']:+.0f} Hz från den sparade frekvensen"
+                        if m.get("df_hz") is not None else "")) if m else None
+                if tips != lbl.get_tooltip_text():
+                    lbl.set_tooltip_text(tips)
+            except Exception:
+                log.exception("Kunde inte uppdatera sändarsignatur")
+                try:
+                    lbl.set_text("Signatur: fel vid jämförelse")
+                except Exception:
+                    pass
+
+        def save_signature(self):
+            db = getattr(self.win, "signatur", None)
+            r = self.last
+            if db is None or not r:
+                self.win.toast("Ingen analys att spara som signatur")
+                return
+            entry = Gtk.Entry()
+            fam = (r.get("fam") or "Signal")
+            f = (r.get("f_abs") or self.win.freq or 0) / 1e6
+            entry.set_text(f"{fam} {f:.3f} MHz")
+            entry.set_hexpand(True)
+            dlg = Adw.AlertDialog(heading="Spara sändarsignatur",
+                                  body="Operativ signatur (heuristik). Via KiwiSDR är den inte ett pålitligt hårdvarufingeravtryck.")
+            try:
+                dlg.set_extra_child(entry)
+            except Exception:
+                pass
+            dlg.add_response("cancel", "Avbryt")
+            dlg.add_response("save", "Spara")
+            dlg.set_default_response("save")
+            dlg.set_close_response("cancel")
+
+            def resp(d, res):
+                if res != "save":
+                    return
+                try:
+                    name = entry.get_text().strip()
+                    ig = getattr(self, "_sig_ig", None)
+                    prof, err = db.add_profile(name, r, ctx=self._sig_ctx(), spec=self._sig_spec(),
+                                               features=ig.stabila if ig else None)
+                    if err:
+                        self.win.toast(err)
+                    else:
+                        self.win.toast(f"Signatur sparad: {prof.get('name')}")
+                        self._update_signature(r)
+                except Exception as ex:
+                    log.exception("Kunde inte spara signatur")
+                    self.win.toast(f"Kunde inte spara signatur: {ex}")
+            dlg.connect("response", resp)
+            try:
+                dlg.present(self.win)
+            except Exception:
+                dlg.present(None)
+
+        def manage_signatures(self):
+            db = getattr(self.win, "signatur", None)
+            if db is None:
+                return
+            r = self.last
+            sig, matches = (None, [])
+            if r:
+                try:
+                    sig, matches = db.match(r, ctx=self._sig_ctx(), spec=self._sig_spec())
+                except Exception:
+                    pass
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            sm = signatur.source_meta((self._sig_ctx() or {}).get("source"))
+            info_lines = []
+            if "kiwi" in (sm.get("reliability") or ""):
+                info_lines.append("Obs: KiwiSDR ger operativ signatur, inte hårdvaru-ID.")
+            if sig and sig.get("features"):
+                f = sig["features"]
+                brief = ", ".join(f"{k}={v}" for k, v in list(f.items())[:7] if v is not None)
+                info_lines.append(f"Aktuell signal: {brief}")
+                if matches:
+                    info_lines.append("Träffar: " + "; ".join(f"{m['name']} {int(float(m['score'])*100)}%" for m in matches[:3]))
+                else:
+                    info_lines.append("Träffar: inga")
+            else:
+                info_lines.append("Ingen aktuell signatur (kör analys på en signal).")
+            info = Gtk.Label(label="\n".join(info_lines), xalign=0, wrap=True, selectable=True)
+            info.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            box.append(info)
+
+            sw = Gtk.ScrolledWindow(min_content_height=220, min_content_width=520,
+                                    hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    vscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+            lb = Gtk.ListBox()
+            lb.set_selection_mode(Gtk.SelectionMode.NONE)
+            lb.add_css_class("boxed-list")
+            sw.set_child(lb)
+            box.append(sw)
+
+            empty_lbl = Gtk.Label(label="Inga sparade signaturer ännu.", xalign=0)
+            empty_lbl.add_css_class("dim-label")
+
+            def rebuild_list():
+                # töm listan
+                child = lb.get_first_child()
+                while child is not None:
+                    nxt = child.get_next_sibling()
+                    lb.remove(child)
+                    child = nxt
+                profiles = list(db.profiles)
+                if not profiles:
+                    box.append(empty_lbl) if empty_lbl.get_parent() is None else None
+                    return
+                if empty_lbl.get_parent() is not None:
+                    box.remove(empty_lbl)
+                for p in reversed(profiles):
+                    row = Gtk.ListBoxRow()
+                    h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
+                                margin_top=6, margin_bottom=6, margin_start=8, margin_end=8)
+                    v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+                    pf = p.get("features") or {}
+                    ctx = p.get("context") or {}
+                    t1 = Gtk.Label(label=p.get("name") or "(utan namn)", xalign=0, wrap=True)
+                    t1.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    t1.add_css_class("heading")
+                    details = []
+                    if pf.get("fam"): details.append(str(pf.get("fam")))
+                    if pf.get("baud") is not None: details.append(f"{pf.get('baud')} bd")
+                    if pf.get("shift_hz") is not None: details.append(f"{pf.get('shift_hz')} Hz shift")
+                    if pf.get("occ_bw_hz") is not None: details.append(f"BW {pf.get('occ_bw_hz')} Hz")
+                    if ctx.get("freq_hz") is not None:
+                        try: details.append(f"{float(ctx['freq_hz'])/1e6:.4f} MHz")
+                        except Exception: pass
+                    rel = (p.get("source") or {}).get("reliability") or "operativ"
+                    details.append(rel)
+                    t2 = Gtk.Label(label=" · ".join(details), xalign=0, wrap=True)
+                    t2.add_css_class("dim-label")
+                    t2.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    v.append(t1); v.append(t2)
+                    h.append(v)
+                    delb = Gtk.Button(icon_name="user-trash-symbolic")
+                    delb.add_css_class("flat")
+                    delb.set_valign(Gtk.Align.CENTER)
+                    delb.set_tooltip_text("Ta bort signaturprofil")
+                    pid = p.get("id")
+                    def _mkdel(pid=pid, name=p.get('name','')):
+                        def _do(*_):
+                            if db.delete_profile(pid):
+                                self.win.toast(f"Tog bort: {name}")
+                                rebuild_list()
+                                if self.last:
+                                    self._update_signature(self.last)
+                        return _do
+                    delb.connect("clicked", _mkdel())
+                    h.append(delb)
+                    row.set_child(h)
+                    lb.append(row)
+
+            rebuild_list()
+            dlg = Adw.AlertDialog(heading="Sändarsignaturer", body="")
+            try:
+                dlg.set_extra_child(box)
+            except Exception:
+                # fallback: text
+                dlg.set_body(f"Sparade profiler: {len(db.profiles)}")
+            dlg.add_response("close", "Stäng")
+            if r:
+                dlg.add_response("save", "Spara aktuell")
+            dlg.set_default_response("close")
+
+            def resp(d, res):
+                if res == "save":
+                    self.save_signature()
+                    # dialogen kan vara stängd; användaren kan öppna igen för uppdaterad lista
+            dlg.connect("response", resp)
+            try:
+                dlg.present(self.win)
+            except Exception:
+                dlg.present(None)
+
         # ── uppdatering ──
         def tick(self):
             an = self.an
@@ -4762,11 +5292,17 @@ def run_gui(args):
             if got or an.tap.target is None:
                 self.mini.queue_draw()
             gw = self.grid.get_width()
-            if gw > 0:
-                self._layout_cells(2 if gw >= 620 else 1)
-            self._show_title()
-            self._place_title()
-            self._fit_cells()
+            now_t = time.monotonic()
+            layout_due = (gw > 0 and (gw != getattr(self, "_an_gw", 0) or
+                                      now_t - getattr(self, "_an_layout_t", 0.0) > 0.4 or got))
+            if layout_due:
+                self._an_gw = gw
+                self._an_layout_t = now_t
+                if gw > 0:
+                    self._layout_cells(2 if gw >= 620 else 1)
+                self._show_title()
+                self._place_title()
+                self._fit_cells()
             if self.follow.get_active():
                 self.follow_tuned()
             an.dial, an.mode = self.win.freq, self.win.engine.mode
@@ -4777,6 +5313,7 @@ def run_gui(args):
                     self.last = r
                     self._update_rows(r)
                     self._show_symbols(r)
+                    self._update_signature(r)
                     self.diag.queue_draw()
                     fd = r.get("bild")
                     if fd is not None:
@@ -5394,18 +5931,25 @@ def run_gui(args):
             if not cfg["aktiv"]:
                 self._chat_rad("(AI-chatten är avstängd. Slå på den under inställningar.)")
                 return
-            system = ai.systemprompt(self._analys_text() if self._bifoga.get_active() else None)
+            # analysen läggs sist i frågan, inte i systemprompten: då börjar varje anrop likadant som det
+            # förra och leverantörens automatiska prompt-cache kan verka (se ai.med_analys)
+            system = ai.systemprompt()
+            analys = self._analys_text() if self._bifoga.get_active() else None
             f_ref = (self.last or {}).get("f_abs")
             self._chat_in.set_text("")
             self._chat_busy = True
             self._chat_send.set_sensitive(False)
             self._chat_msgs.append({"role": "user", "content": text})
             self._chat_rad("Du: " + text)
-            meddelanden = list(self._chat_msgs)
+            meddelanden = ai.med_analys(self._chat_msgs, analys)
 
             def arbeta():
                 try:
                     svar = ai.svar(cfg, meddelanden, system)
+                    u = dict(ai.SENASTE)
+                    if u:
+                        log.info("AI-chatt: %d tokens in (varav %d ur cache, %.0f %%), %d ut", u["in"], u["cache"],
+                                 100.0 * u["cache"] / max(1, u["in"]), u["ut"])
                 except Exception as ex:
                     svar = f"(fel: {ex})"
                 GLib.idle_add(self._chat_klart, svar or "(tomt svar)", f_ref)
@@ -5544,9 +6088,712 @@ def run_gui(args):
             self.get_clipboard().set("\n".join(out))
             self.win.toast("Analysen kopierad")
 
+    class PejlWindow(Adw.Window):
+        """Fas 1-4+: Pejl/TDoA – logg, mottagare/cache, geometri, assisterad handoff, export/import, säkerhetsförberedelser (ingen overifierad automation)."""
+
+        MANUAL_TDOA_NOTES = (
+            "Verifierade/säkra utgångspunkter (manuellt, ingen automation):\n"
+            "• KiwiSDR har stöd för webbanvändning med frekvensparametrar (t.ex. ?f=...). Källa: kiwisdr.com/info (allmän URL-info).\n"
+            "• TDoA-riktning/positionering beskrivs som en KiwiSDR-funktion som nås via KiwiSDR:s webbgränssnitt på GPS-kapabla mottagare med TDoA aktiverat; valet av mottagare och körning sker där.\n"
+            "• I denna miljö gav http://kiwisdr.com/tdoa/ HTTP 403 vid hämtning – konkret endpoint/flöde/API/ToS är därför INTE verifierat här.\n\n"
+            "Innan användning mot publika Kiwis/TDoA:\n"
+            "1. Verifiera aktuellt officiellt KiwiSDR-flöde (admin/help/forum/dokumentation) och att valda mottagare tillåter/tål TDoA.\n"
+            "2. Bekräfta ToS, rate limits, GPS/TDoA-status, täckning och påverkan på andra användare.\n"
+            "3. Använd assistans/handoff manuellt. Ingen automatisk start, polling, masshämtning eller kringgång av skydd.\n\n"
+            "Signalspanaren lagrar förberedelser/resultat lokalt och kan öppna din egen verifierade URL-mall efter bekräftelse.\n\n"
+            "Automation: inaktiverad. Aktivera inte utan uttryckligen verifierat gränssnitt, skriftlig/tydlig ToS-tillåtelse, rate-limit/backoff, felhantering och användarinitierad körning.\n\n"
+            "Verifieringschecklista innan ev. automation (krävs):\n"
+            "□ Exakt endpoint/flöde dokumenterat och testat manuellt.\n"
+            "□ ToS/ägartillstånd uttryckligen tillåter avsedd användning/belastning.\n"
+            "□ GPS/TDoA-kapacitet och mottagarval verifierade per körning.\n"
+            "□ Rate limit, samtidighet, timeout, retry/backoff och avbrott definierade.\n"
+            "□ Endast användarinitierad körning; full loggning; ingen masskörning.\n"
+            "□ Felhantering för 403/429/timeout/kapacitetsfel och säkra standardvärden."
+        )
+
+        def __init__(self, main):
+            super().__init__(title="Pejl (TDoA) – Signalspanaren", transient_for=main,
+                             default_width=840, default_height=880)
+            self.main = main
+            self.log = pejl_tdoa.PejlLog(STATE_DIR)
+            self.rx_cache = pejl_tdoa.ReceiverCache(STATE_DIR)
+            tv = Adw.ToolbarView(); hb = Adw.HeaderBar(); tv.add_top_bar(hb)
+            outer = Gtk.ScrolledWindow(vexpand=True)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                          margin_top=10, margin_bottom=10, margin_start=10, margin_end=10)
+
+            info = Gtk.Label(xalign=0, wrap=True,
+                             label="Pejl/TDoA: logg + mottagarcache + geometri + assisterad handoff + export/import. INGEN automatisk TDoA mot overifierad tjänst.")
+            try: info.add_css_class("dim-label")
+            except Exception: pass
+            info.set_wrap_mode(Pango.WrapMode.WORD_CHAR); box.append(info)
+
+            def row(label, widget):
+                h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                l = Gtk.Label(label=label, xalign=0, width_chars=18)
+                try: l.add_css_class("dim-label")
+                except Exception: pass
+                h.append(l); widget.set_hexpand(True); h.append(widget); box.append(h); return widget
+
+            e = main.engine
+            self.freq_e = row("Frekvens (MHz)", Gtk.Entry()); self.freq_e.set_text(f"{main.freq/1e6:.6f}")
+            self.mode_e = row("Läge/passband", Gtk.Entry()); self.mode_e.set_text(f"{e.mode} {e.bw or ''}".strip())
+            self.label_e = row("Etikett", Gtk.Entry())
+            self.kiwi_e = row("Lyssnar-Kiwi", Gtk.Entry())
+            try:
+                src=getattr(e,"source",None); self.kiwi_e.set_text(getattr(src,"addr","") or getattr(src,"host","") or "")
+            except Exception: pass
+            self.mypos_e = row("Min position", Gtk.Entry()); self.mypos_e.set_text(main.conf.get("my_pos","") or "")
+            self.notes_e = row("Anteckningar", Gtk.Entry())
+
+            box.append(Gtk.Separator()); box.append(Gtk.Label(label="Mottagare / cache", xalign=0))
+            addh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.rx_name_e = Gtk.Entry(placeholder_text="Namn"); self.rx_url_e = Gtk.Entry(placeholder_text="URL http://host:8073", hexpand=True)
+            self.rx_pos_e = Gtk.Entry(placeholder_text="lat,lon"); self.rx_gps_c = Gtk.CheckButton(label="GPS"); self.rx_tdoa_c = Gtk.CheckButton(label="TDoA")
+            for w in (self.rx_name_e,self.rx_url_e,self.rx_pos_e,self.rx_gps_c,self.rx_tdoa_c): addh.append(w)
+            b = Gtk.Button(label="Lägg till/uppd."); b.connect("clicked", lambda *_: self.add_receiver()); addh.append(b); box.append(addh)
+            rxbtns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            for txt, cb in [("Importera text/CSV", self.import_receivers_dialog), ("Exportera mottagare", self.export_receivers_dialog),
+                            ("Markera alla", lambda: self.select_receivers(True)), ("Avmarkera alla", lambda: self.select_receivers(False)),
+                            ("Valda→karta", self.open_selected_maps)]:
+                b = Gtk.Button(label=txt); b.connect("clicked", lambda *_c, cb=cb: cb()); rxbtns.append(b)
+            box.append(rxbtns)
+            self.geom_lbl = Gtk.Label(xalign=0, wrap=True, label="Geometri: –")
+            try: self.geom_lbl.add_css_class("dim-label")
+            except Exception: pass
+            self.geom_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR); box.append(self.geom_lbl)
+            self.rx_sw = Gtk.ScrolledWindow(min_content_height=140, vexpand=False)
+            self.rx_lb = Gtk.ListBox(); self.rx_lb.set_selection_mode(Gtk.SelectionMode.NONE)
+            try: self.rx_lb.add_css_class("boxed-list")
+            except Exception: pass
+            self.rx_sw.set_child(self.rx_lb); box.append(self.rx_sw)
+
+            box.append(Gtk.Separator()); box.append(Gtk.Label(label="Assisterad handoff + säkerhet (ingen automation)", xalign=0))
+            self.handoff_e = row("TDoA URL-mall", Gtk.Entry()); self.handoff_e.set_text(main.conf.get("pejl_tdoa_handoff_url", "") or "")
+            try:
+                self.handoff_e.set_placeholder_text("Egen verifierad mall, t.ex. med {freq_khz} {mode} {receiver_hosts}")
+                self.handoff_e.set_tooltip_text("Platshållare: " + getattr(pejl_tdoa, "HANDOFF_PLACEHOLDERS", "{freq_khz} {mode} {receiver_hosts}"))
+            except Exception: pass
+            opt = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self.confirm_c = Gtk.CheckButton(label="Jag bekräftar verifierad ToS/flöde och ansvar för belastning", active=bool(main.conf.get("pejl_confirm_public_load", False)))
+            self.autocb = Gtk.CheckButton(label="Opt-in: framtida automation (endast verifierad, ej aktiv)", active=False)
+            try: self.autocb.set_sensitive(False); self.autocb.set_tooltip_text("Inaktiverad: ingen verifierad TDoA-automation finns implementerad.")
+            except Exception: pass
+            opt.append(self.confirm_c); opt.append(self.autocb); box.append(opt)
+            hbtns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            for txt, cb in [("Spara inställn.", self.save_handoff_settings), ("Förhandsgranska (dry run)", self.dry_run),
+                            ("Kopiera parametrar", self.copy_handoff), ("Öppna handoff-URL", self.open_handoff),
+                            ("Manual TDoA-info", self.show_manual_notes)]:
+                b = Gtk.Button(label=txt); b.connect("clicked", lambda *_c, cb=cb: cb()); hbtns.append(b)
+            box.append(hbtns)
+
+            box.append(Gtk.Separator()); box.append(Gtk.Label(label="Resultat + logg", xalign=0))
+            self.res_e = row("Resultat lat,lon", Gtk.Entry()); self.unc_e = row("Osäkerhet (m)", Gtk.Entry())
+            self.qual_e = row("Kvalitet/not", Gtk.Entry()); self.url_e = row("Karta/URL", Gtk.Entry())
+            btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            for txt, cb in [("Fyll från aktuell", self.fill_current), ("Spara förberedd", self.save_prepared), ("Spara resultat", self.save_result),
+                            ("Öppna karta", self.open_map), ("Exportera logg", self.export_log_dialog), ("Importera logg", self.import_log_dialog),
+                            ("Uppdatera", self.refresh_all)]:
+                b = Gtk.Button(label=txt); b.connect("clicked", lambda *_c, cb=cb: cb()); btns.append(b)
+            box.append(btns)
+
+            box.append(Gtk.Label(label="Logg (senaste överst)", xalign=0))
+            self.log_sw = Gtk.ScrolledWindow(min_content_height=130, vexpand=True)
+            self.log_lb = Gtk.ListBox(); self.log_lb.set_selection_mode(Gtk.SelectionMode.NONE)
+            try: self.log_lb.add_css_class("boxed-list")
+            except Exception: pass
+            self.log_sw.set_child(self.log_lb); box.append(self.log_sw)
+            outer.set_child(box); tv.set_content(outer); self.set_content(tv); self.refresh_all()
+
+        def fill_current(self):
+            m=self.main; e=m.engine
+            self.freq_e.set_text(f"{m.freq/1e6:.6f}"); self.mode_e.set_text(f"{e.mode} {e.bw or ''}".strip())
+            try:
+                src=getattr(e,"source",None); self.kiwi_e.set_text(getattr(src,"addr","") or getattr(src,"host","") or "")
+            except Exception: pass
+            self.mypos_e.set_text(m.conf.get("my_pos","") or "")
+
+        def add_receiver(self):
+            lat, lon = pejl_tdoa.parse_latlon(self.rx_pos_e.get_text())
+            r = {"name":self.rx_name_e.get_text().strip(),"url":self.rx_url_e.get_text().strip(),"lat":lat,"lon":lon,
+                 "gps":self.rx_gps_c.get_active(),"tdoa":self.rx_tdoa_c.get_active(),"selected":True,"enabled":True,"source":"manual"}
+            if not r["url"] and not r["name"]: self.main.toast("Ange minst URL eller namn för mottagare"); return
+            self.rx_cache.upsert(r)
+            for w in (self.rx_url_e,self.rx_name_e,self.rx_pos_e): w.set_text("")
+            self.rx_gps_c.set_active(False); self.rx_tdoa_c.set_active(False)
+            self.refresh_receivers(); self.main.toast("Mottagare sparad i cache")
+
+        def select_receivers(self, on):
+            for r in self.rx_cache.receivers: r["selected"] = bool(on)
+            self.rx_cache.save(); self.refresh_receivers()
+
+        def _text_dialog(self, heading, body, text, editable=False, ok="Kopiera", cancel="Stäng", on_ok=None):
+            dlg = Adw.AlertDialog(heading=heading, body=body)
+            dlg.set_body_use_markup(False)
+            tv = Gtk.TextView(editable=editable, wrap_mode=Gtk.WrapMode.NONE, monospace=True)
+            tv.get_buffer().set_text(text or "", -1)
+            sw = Gtk.ScrolledWindow(min_content_height=200, min_content_width=640); sw.set_child(tv)
+            try: dlg.set_extra_child(sw)
+            except Exception: pass
+            if editable: dlg.add_response("cancel", cancel)
+            dlg.add_response("ok", ok); dlg.set_default_response("ok")
+            def resp(d, res):
+                if res == "ok" and on_ok:
+                    start,end = tv.get_buffer().get_bounds(); on_ok(tv.get_buffer().get_text(start,end,True))
+                elif res == "ok" and not editable:
+                    try:
+                        self.main.get_clipboard().set_content(Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", GLib.Bytes.new((text or "").encode("utf-8"))))
+                        self.main.toast("Kopierat")
+                    except Exception as ex: self.main.toast(f"Kunde inte kopiera: {ex}")
+            dlg.connect("response", resp)
+            try: dlg.present(self.main)
+            except Exception: dlg.present(None)
+
+        def import_receivers_dialog(self):
+            def do_import(text):
+                try:
+                    rows, report = pejl_tdoa.import_receivers_text(text)
+                    for r in rows: self.rx_cache.upsert(r)
+                    self.refresh_receivers()
+                    msg = f"Importerade/uppdaterade {report['imported']} (rader: {report['lines']}, hoppade: {report['skipped']})."
+                    if report['warnings']: msg += "\n\nVarningar:\n- " + "\n- ".join(report['warnings'][:12])
+                    self._text_dialog("Import­rapport", "", msg, editable=False, ok="Stäng")
+                except Exception as ex:
+                    log.exception("Mottagarimport misslyckades"); self.main.toast(f"Import misslyckades: {ex}")
+            self._text_dialog("Importera mottagare", "Klistra in rader: URL[,namn[,lat,lon[,gps,tdoa]]]. # ignoreras. Befintliga URL:er uppdateras.", "", editable=True, ok="Importera", cancel="Avbryt", on_ok=do_import)
+
+        def export_receivers_dialog(self):
+            csv = pejl_tdoa.export_receivers_csv(self.rx_cache.receivers)
+            txt = pejl_tdoa.export_receivers_text(self.rx_cache.receivers)
+            dlg = Adw.AlertDialog(heading="Exportera mottagare", body="Välj format att kopiera. CSV innehåller alla fält; text är enklare att läsa/importera.")
+            dlg.set_body_use_markup(False)
+            tv = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.NONE, monospace=True)
+            tv.get_buffer().set_text(txt or "", -1)
+            sw = Gtk.ScrolledWindow(min_content_height=200, min_content_width=640); sw.set_child(tv)
+            try: dlg.set_extra_child(sw)
+            except Exception: pass
+            dlg.add_response("close","Stäng"); dlg.add_response("csv","Kopiera CSV"); dlg.add_response("txt","Kopiera text")
+            dlg.set_default_response("close")
+            def resp(d, res):
+                data = csv if res == "csv" else txt if res == "txt" else None
+                if data is None: return
+                try:
+                    self.main.get_clipboard().set_content(Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", GLib.Bytes.new(data.encode("utf-8"))))
+                    self.main.toast("Mottagare kopierade")
+                except Exception as ex: self.main.toast(f"Kunde inte kopiera: {ex}")
+            dlg.connect("response", resp)
+            try: dlg.present(self.main)
+            except Exception: dlg.present(None)
+
+        def open_selected_maps(self):
+            sel = [r for r in self.rx_cache.receivers if r.get("selected") and r.get("enabled", True) and r.get("lat") is not None and r.get("lon") is not None]
+            if not sel: self.main.toast("Inga valda mottagare med position."); return
+            lines = [f"{r.get('name') or r.get('url') or r.get('id')}: {pejl_tdoa.osm_uri(r['lat'], r['lon'])}" for r in sel]
+            if len(sel) > 8:
+                self._text_dialog("Valda mottagare på karta", f"{len(sel)} mottagare – kopiera länkarna (öppnas inte automatiskt i bulk).", "\n".join(lines), editable=False, ok="Kopiera länkar")
+                return
+            dlg = Adw.AlertDialog(heading="Öppna valda mottagare på karta?", body=f"Öppnar {len(sel)} OSM-länkar i webbläsaren (en per mottagare). Ingen nätautomation mot TDoA.\n\n" + "\n".join(lines)[:4000])
+            dlg.set_body_use_markup(False); dlg.add_response("cancel","Avbryt"); dlg.add_response("open","Öppna"); dlg.set_default_response("cancel")
+            def resp(d, res):
+                if res != "open": return
+                for r in sel:
+                    try: Gio.AppInfo.launch_default_for_uri(pejl_tdoa.osm_uri(r['lat'], r['lon']), None)
+                    except Exception: pass
+            dlg.connect("response", resp)
+            try: dlg.present(self.main)
+            except Exception: dlg.present(None)
+
+        def refresh_receivers(self):
+            child = self.rx_lb.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling(); self.rx_lb.remove(child); child = nxt
+            for r in self.rx_cache.receivers:
+                row = Gtk.ListBoxRow(); h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, margin_top=4, margin_bottom=4, margin_start=6, margin_end=6)
+                sel = Gtk.CheckButton(active=bool(r.get("selected")))
+                def _tgl(btn, rid=r.get("id"), url=r.get("url")):
+                    for x in self.rx_cache.receivers:
+                        if x.get("id")==rid or (url and (x.get("url") or "").rstrip("/")== (url or "").rstrip("/")):
+                            x["selected"]=btn.get_active(); self.rx_cache.save(); break
+                    self.update_geometry()
+                sel.connect("toggled", _tgl); h.append(sel)
+                flags = ([x for x,v in (("GPS",r.get("gps")),("TDoA",r.get("tdoa"))) if v] or ["okänd kapacitet"])
+                pos = f"{r['lat']:.4f},{r['lon']:.4f}" if r.get("lat") is not None else "ingen pos"
+                lab = Gtk.Label(label=f"{r.get('name') or r.get('url') or r.get('id')}  [{', '.join(flags)}]  {pos}", xalign=0, hexpand=True, wrap=True)
+                lab.set_wrap_mode(Pango.WrapMode.WORD_CHAR); h.append(lab)
+                if r.get("lat") is not None and r.get("lon") is not None:
+                    mb = Gtk.Button(icon_name="mark-location-symbolic")
+                    try: mb.add_css_class("flat")
+                    except Exception: pass
+                    lat,lon=r.get("lat"),r.get("lon"); u=pejl_tdoa.osm_uri(lat,lon)
+                    mb.connect("clicked", lambda *_ , u=u: Gio.AppInfo.launch_default_for_uri(u, None)); h.append(mb)
+                delb = Gtk.Button(icon_name="user-trash-symbolic")
+                try: delb.add_css_class("flat")
+                except Exception: pass
+                delb.connect("clicked", lambda *_ , rid=r.get("id"), url=r.get("url"): (self.rx_cache.delete(rid, url), self.refresh_all()))
+                h.append(delb); row.set_child(h); self.rx_lb.append(row)
+            self.update_geometry()
+
+        def update_geometry(self):
+            selected = [r for r in self.rx_cache.receivers if r.get("selected") and r.get("enabled", True)]
+            self.geom_lbl.set_text("Geometri/val: " + " | ".join(pejl_tdoa.geometry_warnings(selected)))
+
+        def _entry(self):
+            try: freq_hz = parse_freq(self.freq_e.get_text().strip())
+            except Exception:
+                try: freq_hz = float(self.freq_e.get_text().strip().replace(",", ".")) * 1e6
+                except Exception: freq_hz = self.main.freq
+            receivers = [dict(r) for r in self.rx_cache.receivers if r.get("selected") and r.get("enabled", True)]
+            lat, lon = pejl_tdoa.parse_latlon(self.res_e.get_text())
+            mode_txt = self.mode_e.get_text().strip(); passband_hz = None
+            try:
+                _re = __import__("re"); m = _re.findall(r"[-+]?\d+(?:\.\d+)?", mode_txt.replace(",", " "))
+                if m:
+                    nums = [float(x) for x in m]
+                    if len(nums) >= 2 and nums[1] > nums[0] and nums[1] <= 20000: passband_hz = nums[1]-nums[0]
+                    elif len(nums) == 1 and 10 <= nums[0] <= 20000: passband_hz = nums[0]
+            except Exception: pass
+            mode_name = mode_txt.split()[0].upper() if mode_txt else ""
+            return self.log.make_entry(
+                freq_hz=freq_hz, mode=mode_name or mode_txt, passband_hz=passband_hz, label=self.label_e.get_text().strip(),
+                listening_kiwi=self.kiwi_e.get_text().strip(), my_pos=self.mypos_e.get_text().strip(),
+                notes=self.notes_e.get_text().strip(), receivers=receivers,
+                status="imported" if lat is not None else "prepared", result_lat=lat, result_lon=lon,
+                uncertainty_m=self.unc_e.get_text().strip() or None, quality=self.qual_e.get_text().strip() or None,
+                map_url=self.url_e.get_text().strip() or None)
+
+        def save_handoff_settings(self):
+            self.main.conf["pejl_tdoa_handoff_url"] = self.handoff_e.get_text().strip()
+            self.main.conf["pejl_confirm_public_load"] = bool(self.confirm_c.get_active())
+            self.main.conf["pejl_tdoa_automation_opt_in"] = False
+            try: save_conf(self.main.conf)
+            except Exception: pass
+            self.main.toast("Pejl-inställningar sparade")
+
+        def _dry_text(self):
+            entry = self._entry(); text = pejl_tdoa.handoff_summary(entry)
+            warns = pejl_tdoa.geometry_warnings(entry.get("receivers") or []); tmpl = self.handoff_e.get_text().strip()
+            lines = [text, "Varningar/geometri:", "- " + "\n- ".join(warns), "",
+                     f"Bekräftelse ToS/belastning: {'JA' if self.confirm_c.get_active() else 'NEJ'}",
+                     "Automation opt-in: NEJ (ingen verifierad TDoA-automation implementerad)", "Dry run: ingen nätanslutning utförs."]
+            if tmpl: lines += ["", "Renderad URL-mall (öppnas EJ automatiskt):", pejl_tdoa.render_handoff_url(tmpl, entry)]
+            return "\n".join(lines)
+
+        def dry_run(self): self._text_dialog("Pejl – dry run (ingen nätåtgärd)", "", self._dry_text(), editable=False, ok="Stäng")
+        def show_manual_notes(self): self._text_dialog("Manual TDoA-info (säker)", "", self.MANUAL_TDOA_NOTES, editable=False, ok="Stäng")
+
+        def copy_handoff(self):
+            try:
+                text = self._dry_text()
+                self.main.get_clipboard().set_content(Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", GLib.Bytes.new(text.encode("utf-8"))))
+                self.main.toast("Pejl-parametrar (dry run) kopierade")
+            except Exception as ex:
+                log.exception("Kunde inte kopiera"); self.main.toast(f"Kunde inte kopiera: {ex}")
+
+        def open_handoff(self):
+            tmpl = self.handoff_e.get_text().strip()
+            if not tmpl: self.main.toast("Ange en TDoA URL-mall först (verifiera flöde/ToS)."); return
+            if not self.confirm_c.get_active(): self.main.toast("Bekräfta verifierad ToS/flöde och ansvar för belastning först."); return
+            try: entry = self._entry(); url = pejl_tdoa.render_handoff_url(tmpl, entry)
+            except Exception as ex: self.main.toast(f"Kunde inte bygga URL: {ex}"); return
+            warns = pejl_tdoa.geometry_warnings(entry.get("receivers") or [])
+            body = ("Öppnar din egen/konfigurerade URL-mall i webbläsaren. Ingen automatisk TDoA körs av Signalspanaren.\n\nVarningar:\n- " + "\n- ".join(warns) + "\n\nURL:\n" + url[:1500])
+            dlg = Adw.AlertDialog(heading="Öppna handoff-URL?", body=body[:5000])
+            dlg.set_body_use_markup(False); dlg.add_response("cancel","Avbryt"); dlg.add_response("open","Öppna")
+            dlg.set_default_response("cancel"); dlg.set_close_response("cancel")
+            def resp(d, res):
+                if res != "open": return
+                try: Gio.AppInfo.launch_default_for_uri(url, None)
+                except Exception as ex: self.main.toast(f"Kunde inte öppna URL: {ex}")
+            dlg.connect("response", resp)
+            try: dlg.present(self.main)
+            except Exception: dlg.present(None)
+
+        def save_prepared(self):
+            try:
+                entry = self._entry(); entry["status"] = "prepared" if entry.get("result", {}).get("lat") is None else "imported"
+                self.log.append(entry); self.main.toast("Pejl: sparad i loggen"); self.refresh_log()
+            except Exception as ex:
+                log.exception("Kunde inte spara pejlpost"); self.main.toast(f"Kunde inte spara: {ex}")
+
+        def save_result(self):
+            try:
+                lat, lon = pejl_tdoa.parse_latlon(self.res_e.get_text())
+                if lat is None: self.main.toast("Ange resultat som lat,lon (t.ex. 59.3293, 18.0686)"); return
+                entry = self._entry(); entry["status"] = "completed" if self.qual_e.get_text().strip() else "imported"
+                self.log.append(entry); self.main.toast("Pejl: resultat sparat"); self.refresh_log()
+            except Exception as ex:
+                log.exception("Kunde inte spara pejlresultat"); self.main.toast(f"Kunde inte spara: {ex}")
+
+        def open_map(self):
+            lat, lon = pejl_tdoa.parse_latlon(self.res_e.get_text())
+            if lat is None: self.main.toast("Ingen giltig lat,lon angiven"); return
+            url = self.url_e.get_text().strip() or pejl_tdoa.osm_uri(lat, lon)
+            try: Gio.AppInfo.launch_default_for_uri(url, None)
+            except Exception as ex: self.main.toast(f"Kunde inte öppna karta: {ex}")
+
+        def export_log_dialog(self):
+            try: self._text_dialog("Exportera Pejl-logg (JSONL)", "Kopiera och spara som .jsonl.", pejl_tdoa.export_entries_jsonl(self.log.load_all()), editable=False, ok="Kopiera")
+            except Exception as ex: log.exception("Export misslyckades"); self.main.toast(f"Export misslyckades: {ex}")
+        def import_log_dialog(self):
+            def do_import(text):
+                try:
+                    items = pejl_tdoa.import_entries_jsonl(text)
+                    for it in items: self.log.append(it)
+                    self.refresh_log(); self.main.toast(f"Importerade {len(items)} loggposter")
+                except Exception as ex: log.exception("Loggimport misslyckades"); self.main.toast(f"Import misslyckades: {ex}")
+            self._text_dialog("Importera Pejl-logg (JSONL)", "Klistra in JSONL-rader. Varje giltig objekt-rad läggs till.", "", editable=True, ok="Importera", cancel="Avbryt", on_ok=do_import)
+
+        def refresh_all(self): self.refresh_receivers(); self.refresh_log()
+        def refresh_log(self):
+            child = self.log_lb.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling(); self.log_lb.remove(child); child = nxt
+            for e in reversed(self.log.load_all()[-120:]):
+                row = Gtk.ListBoxRow(); h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=4, margin_bottom=4, margin_start=6, margin_end=6)
+                v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+                tgt = e.get("target") or {}; res = e.get("result") or {}
+                try: fmhz = float(tgt.get("freq_hz") or 0) / 1e6
+                except Exception: fmhz = 0.0
+                head = f"{e.get('created','')} · {fmhz:.4f} MHz {tgt.get('mode','')} · {e.get('status','')}"
+                det = tgt.get("label") or ""
+                if res.get("lat") is not None: det = (det + " | " if det else "") + f"pos {res['lat']:.5f},{res['lon']:.5f} ±{res.get('uncertainty_m') or '?'}m"
+                rxs = e.get("receivers") or []
+                if rxs: det = (det + " | " if det else "") + f"{len(rxs)} mottagare"
+                t1 = Gtk.Label(label=head, xalign=0, wrap=True); t2 = Gtk.Label(label=det or "(ingen etikett/resultat)", xalign=0, wrap=True)
+                try: t2.add_css_class("dim-label")
+                except Exception: pass
+                v.append(t1); v.append(t2); h.append(v)
+                if res.get("lat") is not None:
+                    b = Gtk.Button(icon_name="mark-location-symbolic")
+                    try: b.add_css_class("flat")
+                    except Exception: pass
+                    lat, lon = res.get("lat"), res.get("lon"); url = res.get("map_url") or pejl_tdoa.osm_uri(lat, lon)
+                    b.connect("clicked", lambda *_ , url=url: Gio.AppInfo.launch_default_for_uri(url, None)); h.append(b)
+                row.set_child(h); self.log_lb.append(row)
+
+    class TetraAvkodningWindow(Gtk.Window):
+        """Eget avkodningsfönster för TETRA: nät, tidsluckor, tal och händelser (likt SDR#-pluginets ruta)."""
+
+        def __init__(self, main):
+            # Ett fristående Gtk.Window (inte Adw.Window) så att headern kan sättas som riktig
+            # titelrad: då fungerar flytt, minimera och maximera som vanligt i fönsterhanteraren.
+            super().__init__(title="TETRA-avkodning – Signalspanaren",
+                             default_width=680, default_height=720)
+            self.set_resizable(True)
+            self.main = main
+            self._text = ""
+            self._timer = None
+            hb = Adw.HeaderBar()
+            self.svep_btn = Gtk.Button(label="Sök bärvågor …")
+            self.svep_btn.set_tooltip_text("Sök TETRA-bärvågor i 390–400, 420–430, 460–470 eller 915–921 MHz")
+            self.svep_btn.connect("clicked", lambda *_: main._open_tetra_svep())
+            hb.pack_start(self.svep_btn)
+            self.start_btn = Gtk.Button(label="Starta TETRA")
+            self.start_btn.connect("clicked", lambda *_: self._starta())
+            hb.pack_start(self.start_btn)
+            self.tune_btn = Gtk.Button(label="Huvudbärvåg")
+            self.tune_btn.set_tooltip_text("Stäm in på nätets huvudbärvåg (där synken och anropen sänds)")
+            self.tune_btn.connect("clicked", lambda *_: self._tune())
+            hb.pack_end(self.tune_btn)
+            self.rensa_btn = Gtk.Button(label="Rensa")
+            self.rensa_btn.connect("clicked", lambda *_: self.lista.remove_all())
+            hb.pack_end(self.rensa_btn)
+            self.set_titlebar(hb)          # gör headern till fönstrets titelrad: drag, min/max, stäng
+            sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            sw.set_vexpand(True)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            for m in ("top", "bottom", "start", "end"):
+                getattr(box, f"set_margin_{m}")(12)
+            self.rubrik = Gtk.Label(xalign=0, wrap=True)
+            try:
+                self.rubrik.add_css_class("title-2")
+            except Exception:
+                pass
+            box.append(self.rubrik)
+            self.hint = Gtk.Label(xalign=0, wrap=True)
+            self.hint.add_css_class("dim-label")
+            box.append(self.hint)
+
+            g = Gtk.Grid(column_spacing=18, row_spacing=6)
+            g.set_hexpand(True)
+            self.falt = {}
+            for i, (nyckel, titel) in enumerate((("nat", "Nät"), ("farg", "Färgkod"),
+                                                 ("huvud", "Huvudbärvåg"), ("kvalitet", "Kvalitet"),
+                                                 ("fel", "Frekvensfel"), ("krypto", "Nätets kryptoflagga"),
+                                                 ("kodek", "Talkodek"))):
+                a = Gtk.Label(label=titel, xalign=0)
+                a.add_css_class("dim-label")
+                v = Gtk.Label(label="–", xalign=0, wrap=True)
+                v.set_hexpand(True)
+                g.attach(a, 0, i, 1, 1)
+                g.attach(v, 1, i, 1, 1)
+                self.falt[nyckel] = v
+            box.append(g)
+
+            ag = Adw.PreferencesGroup(title="Tal")
+            self.tal_row = Adw.ActionRow(title="Avkodat tal", subtitle="–")
+            self.tal_row.set_subtitle_lines(2)
+            ag.add(self.tal_row)
+            self.krypto_row = Adw.ActionRow(title="Nätets kryptoflagga", subtitle="–")
+            self.krypto_row.set_subtitle_lines(3)
+            ag.add(self.krypto_row)
+            box.append(ag)
+
+            lg = Adw.PreferencesGroup(title="Tidsluckor")
+            self.luckor = []
+            for i in range(4):
+                r = Adw.ActionRow(title=f"Tidslucka {i + 1}", subtitle="–")
+                lg.add(r)
+                self.luckor.append(r)
+            box.append(lg)
+
+            hg = Adw.PreferencesGroup(title="Händelser")
+            self.lista = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            self.lista.add_css_class("boxed-list")
+            hg.add(self.lista)
+            box.append(hg)
+
+            sw.set_child(box)
+            self.set_child(sw)
+            self.connect("close-request", self._stang)
+            self._timer = GLib.timeout_add(400, self._tick)
+            self._tick()
+
+        def _stang(self, *_):
+            if self._timer:
+                GLib.source_remove(self._timer)
+                self._timer = None
+            return False
+
+        def _starta(self):
+            e = self.main.engine
+            self.main.tune(self.main.freq, "TETRA")
+            if not e.running and hasattr(self.main, "btn_start"):
+                self.main.btn_start.set_active(True)
+
+        def _tune(self):
+            t = self.main.engine.tetra
+            f = t.lage.get("huvud_dl") if t is not None else None
+            if not f:
+                self.main.toast("Ingen huvudbärvåg känd än – vänta på SYSINFO")
+                return
+            self.main.tune(float(f), "TETRA")
+            if not self.main.engine.running and hasattr(self.main, "btn_start"):
+                self.main.btn_start.set_active(True)
+            self.main.toast(f"Stämd till huvudbärvågen {f / 1e6:.4f} MHz")
+
+        def _lagg(self, txt):
+            rad = Adw.ActionRow(title=time.strftime("%H:%M:%S"),
+                                subtitle=GLib.markup_escape_text(txt))
+            self.lista.prepend(rad)
+            while self.lista.get_row_at_index(60) is not None:
+                self.lista.remove(self.lista.get_row_at_index(60))
+
+        def _tick(self):
+            e = self.main.engine
+            t = e.tetra if e.mode == "TETRA" else None
+            if t is None:
+                self.rubrik.set_text("Ingen TETRA-mottagning")
+                self.hint.set_text("Välj moduleringen TETRA och starta mottagningen, eller använd "
+                                   "Sök bärvågor för att hitta ett nät.")
+                for v in self.falt.values():
+                    v.set_text("–")
+                for r in self.luckor:
+                    r.set_subtitle("–")
+                self.tal_row.set_subtitle("–")
+                self.krypto_row.set_subtitle("–")
+                return True
+            s = t.status()
+            txt = tetra.beskriv_status(s)
+            self.rubrik.set_text(f"TETRA {self.main.freq / 1e6:.4f} MHz")
+            self.hint.set_text(txt)
+            if s.get("mcc") is not None:
+                self.falt["nat"].set_text(f"MCC {s['mcc']} MNC {s['mnc']}" +
+                                          (f" – {s.get('nat')}" if s.get("nat") else ""))
+            else:
+                self.falt["nat"].set_text("–")
+            self.falt["farg"].set_text(str(s.get("fargkod", "–")))
+            self.falt["huvud"].set_text(f"{s['huvud_dl'] / 1e6:.4f} MHz" if s.get("huvud_dl") else "–")
+            k = s.get("kvalitet")
+            self.falt["kvalitet"].set_text(f"{k:.0%}" if k is not None else "–")
+            self.falt["fel"].set_text(f"{s.get('frekvensfel', 0):+.0f} Hz" if s.get("mcc") is not None else "–")
+            if s.get("luftkryptering") is True:
+                self.falt["krypto"].set_text("På")
+            elif s.get("luftkryptering") is False:
+                self.falt["krypto"].set_text("Av")
+            else:
+                self.falt["krypto"].set_text("Okänt")
+            if not s.get("tetra_rx"):
+                self.falt["kodek"].set_text("tetra-rx saknas")
+            elif not s.get("kodek"):
+                self.falt["kodek"].set_text("saknas")
+            else:
+                self.falt["kodek"].set_text("finns")
+            aktiva = set(s.get("aktiva_luckor") or [])
+            for i, r in enumerate(self.luckor):
+                r.set_subtitle("trafik" if i + 1 in aktiva else "ledig")
+            ljud = s.get("ljud_s", 0.0) or 0.0
+            if ljud >= 0.05:
+                self.tal_row.set_subtitle(f"{ljud:.1f} s avkodat tal")
+            elif s.get("bfi_tot"):
+                self.tal_row.set_subtitle(
+                    f"{s.get('bfi_fel', 0)} av {s['bfi_tot']} talramar underkändes i CRC "
+                    f"(BFI=1) – inget tal avkodat än")
+            elif s.get("talramar"):
+                self.tal_row.set_subtitle(f"{s['talramar']} trafikramar, inget tal än")
+            else:
+                self.tal_row.set_subtitle("Inga trafikramar än")
+            krypto = []
+            if s.get("luftkryptering") is True:
+                krypto.append("Nätflaggan är på – nätet kan använda luftkryptering, "
+                              "men det avgör inte om det aktuella talet är krypterat.")
+            elif s.get("luftkryptering") is False:
+                krypto.append("Nätflaggan är av – nätet uppger ingen luftkryptering.")
+            else:
+                krypto.append("Nätflaggan är okänd – väntar på SYSINFO.")
+            if s.get("samtalskrypto") == 0:
+                krypto.append("Senaste anropet: Encr=0, okrypterat tal.")
+            elif s.get("samtalskrypto") == 1:
+                krypto.append("Senaste anropet: Encr=1, krypterat tal.")
+            self.krypto_row.set_subtitle(" ".join(krypto))
+            if txt != self._text:
+                self._text = txt
+                self._lagg(txt)
+            return True
+
+    class TetraSvepWindow(Adw.Window):
+        """Söker TETRA-bärvågor på de band där nedlänken får ligga (tetra.BAND) och visar nät per bärvåg."""
+
+        def __init__(self, main):
+            super().__init__(title="Sök TETRA-bärvågor – Signalspanaren", transient_for=main,
+                             default_width=680, default_height=520)
+            self.main = main
+            self.plan, self.timer, self.orig, self.t_steg, self.n_tot = [], None, None, 0.0, 0
+            tv = Adw.ToolbarView()
+            hb = Adw.HeaderBar()
+            self.band_dd = Gtk.DropDown.new_from_strings([b[0] for b in tetra.BAND] + ["Alla band"])
+            self.band_dd.set_selected(2)
+            hb.pack_start(self.band_dd)
+            self.btn = Gtk.Button(label="Starta svep")
+            self.btn.add_css_class("suggested-action")
+            self.btn.connect("clicked", lambda *_: self._stopp("Svepet avbröts") if self.plan or self.timer
+                             else self._start())
+            hb.pack_start(self.btn)
+            tv.add_top_bar(hb)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for m in ("top", "bottom", "start", "end"):
+                getattr(box, f"set_margin_{m}")(10)
+            self.status = Gtk.Label(xalign=0, wrap=True,
+                                    label="Välj band och starta. Mottagningen måste vara igång (RTL-SDR eller rtl_tcp). "
+                                          "Klicka på en bärvåg i listan för att lyssna på den i läget TETRA.")
+            self.status.add_css_class("dim-label")
+            box.append(self.status)
+            self.lista = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            self.lista.add_css_class("boxed-list")
+            sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            sw.set_child(self.lista)
+            box.append(sw)
+            tv.set_content(box)
+            self.set_content(tv)
+            self.connect("close-request", lambda *_: self._stopp(None) or False)
+
+        def _start(self):
+            e = self.main.engine
+            if not e.running:
+                self.main.toast("Starta mottagningen först")
+                return
+            if getattr(e.source, "fixed_center", False) or isinstance(e.source, KiwiSource):
+                self.main.toast("Svepet behöver en SDR som kan stämmas om (RTL-SDR eller rtl_tcp)")
+                return
+            i = self.band_dd.get_selected()
+            band = tetra.BAND if i >= len(tetra.BAND) else [tetra.BAND[i]]
+            self.plan = [(c, lo, hi) for _n, lo, hi in band for c in tetra.svepplan(lo, hi, SR)]
+            self.n_tot = len(self.plan)
+            self.orig = (self.main.freq, e.mode)
+            self.lista.remove_all()
+            self.antal = 0
+            self.btn.set_label("Avbryt")
+            self._nasta()
+
+        def _nasta(self):
+            e = self.main.engine
+            if not self.plan or not e.running:
+                self._stopp(f"Klart – {self.antal} TETRA-bärvågor hittade" if e.running else "Mottagningen stoppades")
+                return
+            c, lo, hi = self.plan[0]
+            self.status.set_text(f"Sveper {c / 1e6:.3f} MHz  (steg {self.n_tot - len(self.plan) + 1} av {self.n_tot}) – "
+                                 f"{self.antal} hittade")
+            e.set_center(c)
+            e.grab_iq(int(SR * 1.3), hoppa=4)
+            self.t_steg = time.monotonic()
+            self.timer = GLib.timeout_add(150, self._vanta)
+
+        def _vanta(self):
+            e = self.main.engine
+            r = e.grab_result() if e.running else None
+            if r is None:
+                if e.running and time.monotonic() - self.t_steg < 10:
+                    return True
+                self.timer = None
+                if self.plan:
+                    self.plan.pop(0)                       # inget data från den här mittfrekvensen: gå vidare
+                self._nasta()
+                return False
+            self.timer = None
+            x, c = r
+            _c, lo, hi = self.plan.pop(0)
+
+            def jobb():
+                try:
+                    res = tetra.svep_block(x, SR, c, lo, hi)
+                except Exception:
+                    log.exception("TETRA-svepet: analysen misslyckades")
+                    res = []
+                GLib.idle_add(self._klar, res)
+            threading.Thread(target=jobb, daemon=True, name="tetra-svep").start()
+            return False
+
+        def _klar(self, res):
+            for r in res:
+                self.antal += 1
+                log.info("TETRA-svep: %s", tetra.beskriv_barvag(r))
+                if r.get("mcc") is not None:
+                    sub = f"MCC {r['mcc']} MNC {r['mnc']}" + (f" – {r['nat']}" if r.get("nat") else "") + \
+                          f" · färgkod {r['fargkod']}"
+                else:
+                    sub = "TETRA-lik signal, synkblocket gick inte att läsa"
+                row = Adw.ActionRow(title=f"{r['f'] / 1e6:.4f} MHz",
+                                    subtitle=GLib.markup_escape_text(
+                                        f"{sub} · {r['snr']:.0f} dB över bruset · kvalitet {r['kvalitet']:.0%}"))
+                b = Gtk.Button(label="Lyssna", valign=Gtk.Align.CENTER)
+                b.connect("clicked", lambda _b, f=r["f"]: self._lyssna(f))
+                row.add_suffix(b)
+                self.lista.append(row)
+            if self.plan or self.orig is not None:
+                self._nasta()
+            return False
+
+        def _lyssna(self, f):
+            self._stopp(None, aterstall=False)
+            self.main.tune(f, "TETRA")
+
+        def _stopp(self, text, aterstall=True):
+            if self.timer:
+                GLib.source_remove(self.timer)
+                self.timer = None
+            self.plan = []
+            self.btn.set_label("Starta svep")
+            orig, self.orig = self.orig, None
+            if orig is not None:
+                self.main.engine.grab_result()
+                if aterstall:
+                    self.main.tune(orig[0], orig[1])     # tillbaka till frekvensen före svepet
+            if text:
+                self.status.set_text(text)
+
     class MainWindow(Adw.ApplicationWindow):
         def __init__(self, app, conf, args):
-            super().__init__(application=app, title=f"{APP_NAME} {VERSION}")
+            super().__init__(application=app, title=f"{APP_NAME} {VERSION}" + (f" – {PROFIL.upper()}" if PROFIL else ""))
             self.conf = conf
             self.args = args
             self.engine = Engine()
@@ -5554,6 +6801,7 @@ def run_gui(args):
             self.web = None
             self.wf_center = conf["freq"] + SR * 0.15
             self.freq = conf["freq"]
+            self._band_zon = band_lage(self.freq)        # bandet vi startar i: ändra inget förrän det lämnas
             self.latest_db = None
             self.latest_c = None
             self._relevel_at = 0
@@ -5580,6 +6828,12 @@ def run_gui(args):
             e = self.engine
             e.mode = conf["mode"] if conf["mode"] in MODES else "WFM"
             e.bw = conf["bw"] or DEFAULT_BW[e.mode]
+            if e.mode in ("WFM", "NFM", "AM") and e.bw < FILTER_STEPS[e.mode][0]:
+                # sparad bredd som inte släpper igenom tal (t.ex. 100 Hz i AM): bara bärvågen hörs
+                log.warning("Sparad bandbredd %.0f Hz är för smal för %s – återställd till %.0f Hz",
+                            e.bw, e.mode, DEFAULT_BW[e.mode])
+                e.bw = DEFAULT_BW[e.mode]
+                conf["bw"] = None
             e.squelch = conf["squelch"]
             e.volume = conf["volume"] / 100
             self._apply_dsp_conf()
@@ -5599,6 +6853,7 @@ def run_gui(args):
             self.ships = {}         # MMSI -> sammanslagen fartygsinformation (AIS)
             self.ship_win = None
             self.webrx_win = None
+            self.pejl_win = None
             self.activity_win = None
             self.activity_active = False
             self._ship_tick = 0
@@ -5606,6 +6861,8 @@ def run_gui(args):
             for k in ("ACARS", "AIS", "APRS"):
                 self.hub.enabled[k] = bool(conf.get(k.lower(), False))
             e.decoders = self.hub
+            self.signatur = signatur.SignaturDB(STATE_DIR)
+            self._last_sig = None
             self.analyzer = analys.Analyzer(SR, os.path.join(CONF_DIR, "signaler.json"))
             e.analyzer = self.analyzer
             self.analyzer.start()
@@ -5628,7 +6885,8 @@ def run_gui(args):
             right.add_css_class("nedre-delare")
             self.flaggor = flaggor.Flaggor(CONF_DIR, CACHE_DIR)
             self.flaggor.kiwi_upptagen = lambda: self.engine.running and isinstance(self.engine.source, KiwiSource)
-            self.flaggor.on_change = lambda: GLib.idle_add(self._flaggor_andrade)
+            self._flaggor_idle = False
+            self.flaggor.on_change = self._flaggor_andrade_idle
             self.analyzer.ny_motor = conf.get("analys_motor", "ny") != "gammal"
             self.analyzer.kontext = lambda f: flaggor.bevis_kontext(self.flaggor, f)
             self._ref_addr = conf.get("flaggor_ref_addr") or flaggor.REFERENS
@@ -5713,11 +6971,14 @@ def run_gui(args):
             if getattr(args, "panel", None):
                 GLib.timeout_add(700, lambda: self._open_frontpanel(args.panel) or False)
             if args.kalibrera:
-                GLib.timeout_add(900, lambda: self._open_calibration() or False)
+                GLib.timeout_add(900 if args.kalibrera != "dab" else 2500,
+                                 lambda: self._open_calibration(dab=args.kalibrera == "dab") or False)
             if args.aktivitetskarta:
                 GLib.timeout_add(800, lambda: self._open_activity() or False)
             if args.fartygskarta:
                 GLib.timeout_add(800, lambda: self._open_ship_map() or False)
+            if getattr(args, "tetra_avkodning", False):
+                GLib.timeout_add(900, lambda: self._open_tetra_avkodning() or False)
             if args.position:
                 self.conf["my_pos"] = args.position
             if args.webbmottagare:
@@ -5868,6 +7129,10 @@ def run_gui(args):
             g.add(self.kiwi_row)
             self._button(g, "🌐 Webbmottagare på nätet …", self._open_webrx).set_tooltip_text(
                 "KiwiSDR, OpenWebRX och WebSDR runt om i världen")
+            # Pejl/TDoA: dold tills funktionen fungerar (se att-göra-listan i docs/ÄNDRINGSLOGG.md)
+            self._pejl_btn = self._button(g, "📡 Pejl (TDoA) …", self._open_pejl)
+            self._pejl_btn.set_tooltip_text("Förbered KiwiSDR TDoA, spara/importera resultat manuellt (Fas 1)")
+            self._pejl_btn.set_visible(False)
             self.agc_row = self._switch(g, "Automatisk förstärkning", c["auto_gain"], self._on_auto_gain)
             self.hw_rows = [self.agc_row]
             self.gain_row = self._spin(g, "Förstärkning (dB)", 0, 49.6, 0.5, c["gain"], 1, self._on_gain)
@@ -5915,6 +7180,20 @@ def run_gui(args):
 
             g = self._section("Demodulator")
             self.bw_row = self._spin(g, "Bandbredd (Hz)", 100, 250000, 100, self.engine.bw, 0, self._on_bw)
+            self.dsd_row = self._combo(g, "Digitalt tal (läget DIG)", dsd.SYSTEM_NAMN,
+                                       dsd.SYSTEM_NYCKLAR.index(c.get("dsd_system", "auto"))
+                                       if c.get("dsd_system") in dsd.SYSTEM_NYCKLAR else 0, self._on_dsd_system)
+            self.dsd_row.set_tooltip_text("System som DSD-FME ska avkoda när moduleringen är DIG. NXDN, dPMR, M17 "
+                                          "och ProVoice känns inte igen automatiskt – välj dem här.")
+            self.engine.dsd_system = dsd.SYSTEM_NYCKLAR[self.dsd_row.get_selected()]
+            self.dsd_status = Adw.ActionRow(title="Digital signal", subtitle="Välj moduleringen DIG för att avkoda")
+            self.dsd_status.set_subtitle_lines(4)
+            g.add(self.dsd_status)
+            GLib.timeout_add(700, self._tetra_tick)
+            self.tetra_svep_win = None
+            self.tetra_avk_win = None
+            self._button(g, "TETRA-avkodning …", self._open_tetra_avkodning)
+            self._button(g, "Sök TETRA-bärvågor …", self._open_tetra_svep)
             self.sq_row = self._spin(g, "Squelch (dB)", -150, 0, 1, c["squelch"], 0, self._on_squelch,
                                      "-150 = alltid öppen")
             self.vol_row = self._spin(g, "Volym (%)", 0, 300, 5, c["volume"], 0, self._on_volume)
@@ -5936,6 +7215,12 @@ def run_gui(args):
                          lambda v: self._set_conf("auto_sideband", v)).set_tooltip_text(
                 "I USB/LSB: byt till LSB på 160/80/40 m (tal) och USB annars (30 m och uppåt, 60 m, FT8/data, "
                 "flyg, sjöfart) när du stämmer till ett annat område. Ett handvalt sidband gäller tills du lämnar området.")
+            self._switch(g, "Automatiskt läge efter band", c.get("auto_band", True),
+                         lambda v: self._set_conf("auto_band", v)).set_tooltip_text(
+                "Ställer in modulering och lägets standardbandbredd när du stämmer in i ett band där nästan allt "
+                "sänds på samma sätt: flygradio 118–137 MHz (AM), FM-rundradio (WFM), marin VHF, 2 m FM, PMR446 och "
+                "LPD433 (NFM), militärflyg (AM) och AM-rundradio på lång-, mellan- och kortvåg. Ett läge du väljer "
+                "själv gäller tills du lämnar bandet.")
             box.append(g)
 
             g = self._section("Visning")
@@ -6455,6 +7740,20 @@ def run_gui(args):
                 self.toast("Direktsampling är på – den tar bara emot under 28,8 MHz. Stäng av den för VHF/UHF.")
             elif not self.conf.get("direct") and freq < 24e6 <= self.freq:
                 self.toast("Under 24 MHz behövs direktsampling (Mottagare → Direktsampling → Q-gren)")
+            # Band med en enda vanlig modulering: ställ in läge och standardbandbredd när man kommer in i bandet.
+            # Ett läge som anges (bokmärke, flagga, skanner) eller väljs för hand gäller tills bandet lämnas.
+            bz = band_lage(freq)
+            if bz != getattr(self, "_band_zon", None):
+                self._band_zon = bz
+                if bz and not mode and self.conf.get("auto_band", True) \
+                        and not getattr(self.scanner, "active", False):
+                    andrat = bz[0] != e.mode or e.bw != DEFAULT_BW[bz[0]]
+                    if bz[0] != e.mode:
+                        mode = bz[0]
+                    elif e.bw != DEFAULT_BW[e.mode]:
+                        self.bw_row.set_value(DEFAULT_BW[e.mode])       # samma läge, men bredden från ett annat band
+                    if andrat:
+                        GLib.idle_add(lambda z=bz: self.toast(f"{z[0]} {fmt_bw(DEFAULT_BW[z[0]])} – {z[1]}") or False)
             if not mode and e.mode in ("USB", "LSB") and self.conf.get("auto_sideband", True) \
                     and not getattr(self.scanner, "active", False):
                 side, zon = ssb_zone(freq)
@@ -6530,6 +7829,15 @@ def run_gui(args):
                 n_ref = len(fl.kiwi.get(fl.ref, [])) if fl.ref else 0
                 r.set_subtitle(f"{n_egna} egna, {n_kiwi} från Kiwin, {n_ref} från referensen"
                                + (f" – {fl.status}" if fl.status else ""))
+            self._flaggor_idle = False
+            return False
+
+        def _flaggor_andrade_idle(self):
+            # Samla ihop burstar av flaggändringar till en UI-uppdatering.
+            if getattr(self, "_flaggor_idle", False):
+                return False
+            self._flaggor_idle = True
+            GLib.idle_add(self._flaggor_andrade)
             return False
 
         def _on_flaggor_kiwi(self, v):
@@ -6697,6 +8005,12 @@ def run_gui(args):
             e = self.engine
             e.mode = mode
             e.bw = DEFAULT_BW[mode]
+            if mode == "DIG":                                # kanalbredden följer det valda digitala systemet
+                e.bw = dsd.SYSTEM[dsd.SYSTEM_NYCKLAR.index(e.dsd_system)][3]
+                self.dsd_status.set_subtitle("Söker digital signal …" if dsd.hitta() else
+                                             "DSD-FME är inte installerat (kommandot dsd-fme saknas)")
+            if mode == "TETRA":
+                self.dsd_status.set_subtitle("Söker TETRA-synk …")
             self.conf["mode"] = mode
             self.conf["bw"] = None
             self._updating = True
@@ -7280,9 +8594,10 @@ def run_gui(args):
             return {"snr": snr, "offset": meas - true_hz, "apparent_ppm": apparent_ppm,
                     "suggested": self._cur_ppm() - apparent_ppm}
 
-        def _open_calibration(self):
+        def _open_calibration(self, dab=False):
             from collections import deque as _dq
             win = Adw.Window(title="Kalibrera frekvens", modal=True, transient_for=self, default_width=470)
+            self.calib_win = win
             tv = Adw.ToolbarView()
             tv.add_top_bar(Adw.HeaderBar())
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -7294,6 +8609,8 @@ def run_gui(args):
             info.set_markup("Ställ in mottagaren på en <b>känd, stabil bärvåg</b> – t.ex. en tidssignal "
                             "(RWM 4,996/9,996/14,996 MHz via direktsampling), en fyrsändare, en repeater "
                             "eller en mellanvågssändare. Skriv den exakta frekvensen och tryck Mät.\n"
+                            "Med en RTL-SDR på VHF: tryck <b>DAB</b>. Programmet söker upp DAB-sändarna "
+                            "(174–240 MHz), som är låsta till GPS, och mäter dongelns fel mot dem.\n"
                             "Med en KiwiSDR som källa sparas korrigeringen för just den Kiwin.")
             box.append(info)
             g = Adw.PreferencesGroup()
@@ -7303,7 +8620,18 @@ def run_gui(args):
             # Avrunda till närmaste jämna kHz som startförslag (standardkanaler ligger nästan alltid på jämna kHz)
             fr.set_text(fmt_mhz(round(f_init / 1000.0) * 1000.0))
             g.add(fr)
-            presets = Gtk.Box(spacing=6, wrap=True if hasattr(Gtk.Box, "set_wrap") else False)
+            # Gtk.Box kan inte radbryta (egenskapen "wrap" finns inte – dialogen kraschade). Adw.WrapBox
+            # (libadwaita 1.7+) bryter raden när knapparna inte ryms, annars en vanlig rad.
+            presets = None
+            if hasattr(Adw, "WrapBox"):
+                try:
+                    presets = Adw.WrapBox()
+                    presets.set_child_spacing(6)
+                    presets.set_line_spacing(4)
+                except Exception:
+                    presets = None
+            if presets is None:
+                presets = Gtk.Box(spacing=6)
             presets_lbl = Gtk.Label(label="Snabbval:", xalign=0, css_classes=["dim-label"])
             presets.append(presets_lbl)
             for lbl, f_p in (("Närmaste kHz", round(f_init / 1000.0) * 1000.0),
@@ -7314,6 +8642,11 @@ def run_gui(args):
                     meas_btn.set_active(False), fr.set_text(fmt_mhz(hz)),
                     meas_btn.set_active(True) if self.engine.running else None))
                 presets.append(pb)
+            dab_btn = Gtk.Button(label="DAB (GPS-låst)")
+            dab_btn.add_css_class("flat")
+            dab_btn.set_tooltip_text("Söker igenom DAB-banden, mäter de starkaste blockens mittfrekvens och föreslår "
+                                     "korrigering. Tar 10–15 sekunder; ljudet är tyst under tiden.")
+            presets.append(dab_btn)
             box.append(presets)
             sig_row = Adw.ActionRow(title="Signal", subtitle="–")
             off_row = Adw.ActionRow(title="Uppmätt avvikelse", subtitle="–")
@@ -7400,10 +8733,149 @@ def run_gui(args):
                 self.toast(f"Frekvenskorrigering satt till {vt} ppm")
                 state["hist"].clear()           # mät om för att bekräfta ~0
 
+            # ── kalibrering mot DAB: sök upp blocken, mät de starkaste, föreslå korrigering ──
+            def dab_stall(f_dab):
+                e = self.engine
+                e.set_center(dabkal.mottagarmitt(f_dab))
+                e.offset = -dabkal.MITT_OFFSET
+                e.reset_squelch()
+                self.freq = f_dab
+                self._update_freq_label()
+                self.view.queue_draw()
+
+            def dab_avsluta(text=None):
+                d = state.get("dab")
+                if d is None:
+                    return
+                state["dab"] = None
+                if d["timer"]:
+                    GLib.source_remove(d["timer"])
+                self.engine.volume = d["vol"]
+                self.tune(d["freq"], d["mode"])           # tillbaka dit mottagaren stod
+                dab_btn.set_sensitive(True)
+                meas_btn.set_sensitive(True)
+                if text:
+                    sig_row.set_subtitle(text)
+                    log.info("Frekvenskalibrering mot DAB avbröts: %s", text)
+
+            def dab_tick():
+                d, e = state.get("dab"), self.engine
+                if d is None:
+                    return False
+                if not e.running:
+                    d["timer"] = None
+                    dab_avsluta("mottagningen stoppades")
+                    return False
+                now = time.monotonic()
+                if d["vantar"]:
+                    r = e.grab_result()
+                    if r is None:
+                        if now - d["t_begar"] > 6.0:
+                            d["timer"] = None
+                            dab_avsluta("fick ingen data från mottagaren")
+                            return False
+                        return True
+                    d["vantar"] = False
+                    if d["fas"] == "sok":
+                        q, _p = dabkal.finns_dab(r[0])
+                        namn, mhz = dabkal.KANALER[d["i"]]
+                        if q >= 0.25:
+                            d["traffar"].append((q, namn, mhz * 1e6))
+                    else:
+                        _q, namn, f = d["vald"][d["j"]]
+                        m = dabkal.mat(r[0])
+                        if m is not None:
+                            d["matt"].setdefault(namn, []).append(m["fel_hz"] / f * 1e6)
+                        d["n"] += 1
+                if d["fas"] == "sok":
+                    d["i"] += 1
+                    if d["i"] < len(dabkal.KANALER):
+                        namn, mhz = dabkal.KANALER[d["i"]]
+                        dab_stall(mhz * 1e6)
+                        e.grab_iq(2 * BLOCK)
+                        d["vantar"], d["t_begar"] = True, now
+                        hitt = ", ".join(t[1] for t in d["traffar"])
+                        sig_row.set_subtitle(f"söker DAB-block … {namn} ({d['i'] + 1} av {len(dabkal.KANALER)})"
+                                             + (f" – hittat {hitt}" if hitt else ""))
+                        return True
+                    if not d["traffar"]:
+                        d["timer"] = None
+                        dab_avsluta("hittade inget DAB-block på 174–240 MHz – kontrollera antennen")
+                        return False
+                    d["traffar"].sort(reverse=True)
+                    d.update(fas="mat", vald=d["traffar"][:3], j=0, n=0)
+                if d["n"] >= 3:
+                    d["j"], d["n"] = d["j"] + 1, 0
+                if d["j"] < len(d["vald"]):
+                    _q, namn, f = d["vald"][d["j"]]
+                    if d["n"] == 0:
+                        dab_stall(f)
+                    e.grab_iq(dabkal.BEHOV, hoppa=2 if d["n"] == 0 else 0)
+                    d["vantar"], d["t_begar"] = True, now
+                    sig_row.set_subtitle(f"mäter {namn} ({f / 1e6:.3f} MHz) … {d['n'] + 1} av 3")
+                    return True
+                # klart: median per block, sedan median över blocken
+                per = {namn: float(np.median(v)) for namn, v in d["matt"].items() if v}
+                d["timer"] = None
+                if not per:
+                    dab_avsluta("DAB-blocken gick inte att mäta (för svaga eller störda)")
+                    return False
+                med_app = float(np.median(list(per.values())))
+                f_ref = next(f for _q, namn, f in d["vald"] if namn in per)
+                sug = self._cur_ppm() - med_app
+                state["suggested"], state["true"] = int(round(sug)), f_ref
+                sig_row.set_subtitle("DAB " + ", ".join(f"{namn} {v:+.2f} ppm" for namn, v in per.items()))
+                sprid = f", spridning {max(per.values()) - min(per.values()):.2f} ppm mellan blocken" if len(per) > 1 else ""
+                off_row.set_subtitle(f"{med_app * f_ref / 1e6:+.0f} Hz vid {f_ref / 1e6:.3f} MHz  ({med_app:+.2f} ppm){sprid}")
+                sug_row.set_subtitle(f"{state['suggested']:+d} ppm  (exakt {sug:+.2f}; dongeln tar bara hela ppm)")
+                apply_btn.set_sensitive(True)
+                log.info("Frekvenskalibrering mot DAB: %s – uppmätt %+.2f ppm, föreslagen korrigering %+d ppm (nu %s)",
+                         ", ".join(f"{namn} {v:+.2f}" for namn, v in per.items()), med_app, state["suggested"],
+                         self._cur_ppm())
+                dab_avsluta()
+                return False
+
+            def dab_start(*_):
+                e = self.engine
+                if state.get("dab") is not None:
+                    return
+                if not e.running:
+                    self.toast("Starta mottagningen först")
+                    return
+                if isinstance(e.source, KiwiSource) or getattr(e.source, "fixed_center", False):
+                    self.toast("DAB-kalibreringen behöver en RTL-SDR eller rtl_tcp (174–240 MHz)")
+                    return
+                if self.conf.get("direct"):
+                    self.toast("Stäng av direktsampling först – DAB ligger på 174–240 MHz")
+                    return
+                if self.scanner.active:
+                    self.scanner.stop()
+                meas_btn.set_active(False)
+                state["dab"] = d = {"fas": "sok", "i": -1, "traffar": [], "vald": [], "j": 0, "n": 0, "matt": {},
+                                    "vantar": False, "t_begar": 0.0, "vol": e.volume, "freq": self.freq,
+                                    "mode": e.mode, "timer": None}
+                e.volume = 0.0
+                dab_btn.set_sensitive(False)
+                meas_btn.set_sensitive(False)
+                apply_btn.set_sensitive(False)
+                off_row.set_subtitle("–")
+                sug_row.set_subtitle("–")
+                log.info("Frekvenskalibrering mot DAB startad")
+                d["timer"] = GLib.timeout_add(60, dab_tick)
+
+            def on_close(*_):
+                stop_timer()
+                dab_avsluta()
+                self.calib_win = None
+                return False
+
+            dab_btn.connect("clicked", dab_start)
             meas_btn.connect("toggled", on_meas)
             apply_btn.connect("clicked", on_apply)
-            win.connect("close-request", lambda *_: (stop_timer(), False)[1])
+            win.connect("close-request", on_close)
             win.present()
+            if dab:
+                GLib.timeout_add(600, lambda: dab_start() or False)
 
         def _on_direct(self, i):
             self.conf["direct"] = i
@@ -7523,7 +8995,8 @@ def run_gui(args):
                     self.flaggor.satt_kiwi(nyckel, src.addr, hamta=False)
                     if not self.flaggor.har_cache(nyckel):
                         self.flaggor.hamta(nyckel, src.addr)
-                    src.vanta_flaggor = lambda: self.flaggor.vanta_pa_hamtning(nyckel)
+                    # Kort, avbrytbar väntan: fördröj inte ljudstart länge (undviker UI/stopphäng vid start).
+                    src.vanta_flaggor = lambda: self.flaggor.vanta_pa_hamtning(nyckel, timeout=5.0, cancel=lambda: not e.running)
                 else:
                     self.flaggor.satt_kiwi(None, None)
                 e.start(src)
@@ -7561,7 +9034,74 @@ def run_gui(args):
             self.iq_btn.set_title("Starta IQ-inspelning")
             return False
 
+        def _open_tetra_svep(self, *_):
+            if self.tetra_svep_win is None:
+                self.tetra_svep_win = TetraSvepWindow(self)
+                self.tetra_svep_win.connect("close-request", lambda *_: setattr(self, "tetra_svep_win", None) or False)
+            self.tetra_svep_win.present()
+
+        def _open_tetra_avkodning(self, *_):
+            if self.tetra_avk_win is None:
+                self.tetra_avk_win = TetraAvkodningWindow(self)
+                self.tetra_avk_win.connect("close-request", lambda *_: setattr(self, "tetra_avk_win", None) or False)
+            self.tetra_avk_win.present()
+
+        def _tetra_tick(self):
+            t = self.engine.tetra
+            if self.engine.mode == "TETRA" and self.engine.running and t is not None:
+                s = t.status()
+                self.dsd_status.set_subtitle(GLib.markup_escape_text(tetra.beskriv_status(s)))
+                nyckel = (s.get("talramar"), s.get("bfi_tot"), s.get("bfi_fel"),
+                          round(s.get("ljud_s", 0.0) or 0.0, 2), s.get("traning"))
+                nu = time.monotonic()
+                if nyckel != getattr(self, "_tetra_tal_nyckel", None) and \
+                        nu - getattr(self, "_tetra_tal_logg_tid", 0.0) > 5.0:
+                    self._tetra_tal_nyckel = nyckel
+                    self._tetra_tal_logg_tid = nu
+                    log.info("TETRA tal: talramar=%s bfi=%s/%s ljud=%.2f s aach=%s/%s traning=%s kval=%.0f%% fel=%+.0f Hz (trafik i lucka %s)",
+                             s.get("talramar", 0), s.get("bfi_fel", 0), s.get("bfi_tot", 0),
+                             s.get("ljud_s", 0.0) or 0.0,
+                             s.get("aach_trafik", 0), s.get("aach_n", 0),
+                             s.get("traning", 0), 100 * (s.get("kvalitet", 0.0) or 0.0),
+                             s.get("frekvensfel", 0.0) or 0.0,
+                             ",".join(str(x) for x in (s.get("aktiva_luckor") or [])) or "-")
+            return True
+
+        def _on_dsd_system(self, i):
+            nyckel, _namn, _fl, bredd = dsd.SYSTEM[i]
+            self.conf["dsd_system"] = nyckel
+            self.engine.dsd_system = nyckel
+            if self.engine.mode == "DIG" and self.engine.bw != bredd:
+                self.bw_row.set_value(bredd)
+
+        def _on_dsd(self, l):
+            """Ny digital sändning (system, talgrupp eller radio-ID har ändrats)."""
+            txt = dsd.beskriv(l)
+            self.dsd_status.set_subtitle(GLib.markup_escape_text(txt))
+            log.info("Digitalt tal %.4f MHz: %s", self.freq / 1e6, txt)
+            if not (l.get("tgt") or l.get("src")):
+                return
+            self._on_decoded({
+                "time": time.time(), "freq": self.freq, "type": l.get("system", "DIG"), "level": self.engine.level,
+                "src": l.get("src") or "", "name": f"TG {l['tgt']}" if l.get("tgt") else "",
+                "kind": ("Krypterat " if l.get("krypterat") else "") + (l.get("typ") or "samtal"),
+                "text": txt})
+
         def _on_engine_event(self, kind, val):
+            if kind == "dsd":
+                self._on_dsd(val)
+                return False
+            if kind == "tetra":
+                txt = tetra.beskriv_status(val)
+                log.info("TETRA %.4f MHz: %s", self.freq / 1e6, txt)
+                self._on_decoded({
+                    "time": time.time(), "freq": self.freq, "type": "TETRA", "level": self.engine.level,
+                    "src": f"{val.get('mcc')}-{val.get('mnc')}", "name": val.get("nat") or "",
+                    "kind": f"färgkod {val.get('fargkod')}", "text": txt})
+                return False
+            if kind == "dsd_fel":
+                self.toast(f"Digitalt tal: {val}", timeout=8)
+                return False
             if kind == "rec_auto_start":
                 self.toast(f"Spelar in: {os.path.basename(val)}")
             elif kind == "play_end":
@@ -7570,6 +9110,10 @@ def run_gui(args):
                     self.btn_start.set_active(False)
             elif kind == "kiwi_status":
                 self.toast(val, timeout=8)
+            elif kind == "rec_error":
+                if self.btn_rec.get_active():
+                    self.btn_rec.set_active(False)
+                self.toast(f"Ljudinspelningen stoppades: {val}", timeout=8)
             elif kind == "iq_error":
                 self.iq_btn.set_title("Starta IQ-inspelning")
                 self.toast(f"IQ-inspelningen stoppades: {val}", timeout=8)
@@ -7965,12 +9509,15 @@ def run_gui(args):
                     with open(path, "w", newline="", encoding="utf-8") as fh:
                         wr = csv.writer(fh)
                         wr.writerow(["nr", "forst_sedd", "frekvens_hz", "bandbredd_hz", "topp_db", "snr_db",
-                                     "langd_s", "typ", "band", "status"])
+                                     "langd_s", "typ", "band", "status", "sig_id", "sig_match", "sig_score"])
                         for i in range(self.log_store.get_n_items()):
                             dd = self.log_store.get_item(i).data
+                            ss = dd.get("signal_signature") or {}
+                            sm = ss.get("match") or {}
                             wr.writerow([dd["id"], datetime.datetime.fromtimestamp(dd["first"]).isoformat(timespec="seconds"),
                                          round(dd["f"]), round(dd["bw"]), round(dd["peak"], 1), round(dd["snr"], 1),
-                                         round(dd["dur"], 1), dd["cls"], dd["band"], dd["status"]])
+                                         round(dd["dur"], 1), dd["cls"], dd["band"], dd["status"],
+                                         ss.get("sig_id", ""), sm.get("name", ""), sm.get("score", "")])
                     self.toast(f"Exporterade till {path}")
                     log.info("Signallogg exporterad: %s", path)
                 except OSError as ex:
@@ -8051,6 +9598,21 @@ def run_gui(args):
             except Exception as ex:
                 log.exception("Kunde inte öppna listan över webbmottagare")
                 self.toast(f"Kunde inte öppna webbmottagarna: {ex}")
+
+        def _open_pejl(self):
+            try:
+                if self.pejl_win is None:
+                    self.pejl_win = PejlWindow(self)
+                else:
+                    try:
+                        self.pejl_win.fill_current()
+                        self.pejl_win.refresh_log()
+                    except Exception:
+                        pass
+                self.pejl_win.present()
+            except Exception as ex:
+                log.exception("Kunde inte öppna Pejl (TDoA)")
+                self.toast(f"Kunde inte öppna Pejl: {ex}")
 
         def open_uri(self, uri):
             try:
@@ -8191,6 +9753,32 @@ def run_gui(args):
         def _on_decoded(self, msg):
             if msg.get("type") == "AIS":
                 self._ais_update(msg)
+            # Bifoga operativ sändarsignatur/match om tillgänglig (B: loggning/export).
+            try:
+                sig = getattr(self, "_last_sig", None)
+                ap = getattr(self, "an_panel", None)
+                if sig and ap is not None and getattr(ap, "last", None):
+                    try:
+                        mf = float(msg.get("freq")) if msg.get("freq") is not None else None
+                    except Exception:
+                        mf = None
+                    af = (ap.last or {}).get("f_abs") or getattr(getattr(ap.an, "tap", None), "target", None)
+                    try:
+                        af = float(af) if af is not None else None
+                    except Exception:
+                        af = None
+                    if mf is None or af is None or abs(mf - af) <= max(5000.0, float((ap.last or {}).get("occ_bw") or 3000.0)):
+                        msg = dict(msg)
+                        msg["signal_signature"] = {
+                            "sig_v": sig.get("sig_v"),
+                            "sig_id": sig.get("sig_id"),
+                            "reliability": sig.get("reliability"),
+                            "warnings": sig.get("warnings"),
+                            "features": sig.get("features"),
+                            "match": sig.get("match"),
+                        }
+            except Exception:
+                log.exception("Kunde inte bifoga sändarsignatur till avkodat meddelande")
             self.dec_store.append(Row(msg))
             self.decoded_rows += 1
             self.dec_count.set_text(f"{self.decoded_rows} meddelanden")
@@ -8218,6 +9806,11 @@ def run_gui(args):
             lines += [f"{k}: {v}" for k, v in d.get("details", [])]
             if d.get("pos"):
                 lines.append(f"Position: {d['pos'][0]:.5f}, {d['pos'][1]:.5f}")
+            ss = d.get("signal_signature") or {}
+            if ss.get("sig_id"):
+                m = ss.get("match") or {}
+                mtxt = f", liknar {m.get('name')} ({int(float(m.get('score',0))*100)}%)" if m.get("name") else ""
+                lines.append(f"Signatur: {ss.get('sig_id')} ({ss.get('reliability','operativ')}){mtxt}")
             lines += [f"Nivå: {d['level']:.0f} dB över brus", "", d["text"] or "(ingen text)"]
             dlg = Adw.AlertDialog(heading="Avkodat meddelande", body="\n".join(lines))
             dlg.set_body_use_markup(False)
@@ -8255,13 +9848,16 @@ def run_gui(args):
                     with open(path, "w", newline="", encoding="utf-8") as fh:
                         wr = csv.writer(fh)
                         wr.writerow(["tid", "frekvens_hz", "typ", "avsandare", "namn", "kategori", "lat", "lon",
-                                     "niva_db", "text"])
+                                     "niva_db", "text", "sig_id", "sig_match", "sig_score", "sig_reliability"])
                         for i in range(self.dec_store.get_n_items()):
                             dd = self.dec_store.get_item(i).data
                             pos = dd.get("pos") or ("", "")
+                            ss = dd.get("signal_signature") or {}
+                            sm = ss.get("match") or {}
                             wr.writerow([datetime.datetime.fromtimestamp(dd["time"]).isoformat(timespec="seconds"),
-                                         round(dd["freq"]), dd["type"], dd["src"], dd["name"], dd["kind"],
-                                         pos[0], pos[1], round(dd["level"], 1), dd["text"]])
+                                         round(dd["freq"]), dd["type"], dd.get("src",""), dd.get("name",""), dd.get("kind",""),
+                                         pos[0], pos[1], round(float(dd.get("level", 0) or 0), 1), dd.get("text",""),
+                                         ss.get("sig_id",""), sm.get("name",""), sm.get("score",""), ss.get("reliability","")])
                     self.toast(f"Exporterade till {path}")
                 except OSError as ex:
                     log.error("CSV-export misslyckades: %s", ex)
@@ -8490,7 +10086,7 @@ def run_gui(args):
             """Renderar fönstret till en PNG-fil (fungerar även under Wayland)."""
             try:
                 win = self
-                for w in (getattr(self, "panel_win", None), getattr(self, "webrx_win", None),
+                for w in (getattr(self, "calib_win", None), getattr(self, "panel_win", None), getattr(self, "webrx_win", None),
                           getattr(self, "activity_win", None), getattr(self, "ship_win", None),
                           getattr(self, "an_win", None)):
                     if w is not None and w.get_visible():
@@ -8533,11 +10129,27 @@ def run_gui(args):
             e = self.engine
             got = False
             e.view_zoom, e.view_center = self.view.requested_view()
-            while e.spec_q:
+            # Begränsa arbete per UI-tick: vid hög last (t.ex. Kiwi-start + analys)
+            # kan spec-kön fyllas snabbare än huvudtråden hinner rita.
+            n_spec = 0
+            max_spec = 3
+            latest_spec = None
+            while e.spec_q and n_spec < max_spec:
                 try:
-                    db, c, zl = e.spec_q.popleft()
+                    item = e.spec_q.popleft()
                 except IndexError:
                     break
+                latest_spec = item
+                n_spec += 1
+            # Om kön växer: släpp mellanliggande linjer men behåll nyaste spektrumet.
+            if len(e.spec_q) > 8:
+                try:
+                    latest_spec = e.spec_q.pop()
+                    e.spec_q.clear()
+                except Exception:
+                    pass
+            if latest_spec is not None:
+                db, c, zl = latest_spec
                 self.latest_db, self.latest_c = db, c
                 if zl is None:
                     zl = (db, c, float(SR))
@@ -8565,7 +10177,10 @@ def run_gui(args):
                     self.sq_lbl.set_text("● SIGNAL" if e.sq_open and e.squelch > -150 else "")
             self.scanner.tick()
             try:
-                self.an_panel.tick()
+                # Analyspanelen är dyr vid hög belastning; hoppa över om inte synlig.
+                ap = getattr(self, "an_panel", None)
+                if ap is None or getattr(ap, "get_mapped", lambda: True)():
+                    ap.tick() if ap is not None else self.an_panel.tick()
             except Exception:
                 log.exception("Fel vid uppdatering av signalanalysen")
             return True
@@ -9071,6 +10686,7 @@ def selftest(seconds=4.0):
         dec_ok &= good
         print(f"  Analysavkodare {name}: {'OK' if good else 'FEL'} ({feat['klass'] if feat else '–'})")
     iq_ok = selftest_iq()
+    iq_ok &= dabkal.selftest()
     webrx_ok = selftest_webrx()
     scan_ok = selftest_scan()
     try:
@@ -9129,6 +10745,8 @@ def main():
     p.add_argument("--acars", action="store_true", help="slå på ACARS-avkodning")
     p.add_argument("--ais", action="store_true", help="slå på AIS-avkodning (fartyg)")
     p.add_argument("--aprs", action="store_true", help="slå på APRS-avkodning")
+    p.add_argument("--tetra-avkodning", action="store_true",
+                   help="öppna TETRA-avkodningsfönstret direkt")
     p.add_argument("--direktsampling", choices=["av", "i", "q"], help="direktsampling för HF (q för RTL-SDR v3/NESDR)")
     p.add_argument("--fartygskarta", action="store_true", help="öppna fartygskartan (AIS) direkt")
     p.add_argument("--webbmottagare", action="store_true",
@@ -9137,7 +10755,8 @@ def main():
                    help="skriv ut webbmottagare i terminalen, t.ex. --lista-webbmottagare sverige")
     p.add_argument("--position", metavar="LOKATOR", help="din position för avstånd, t.ex. JO99bg eller 59.33,18.07")
     p.add_argument("--aktivitetskarta", action="store_true", help="öppna aktivitetskartan direkt")
-    p.add_argument("--kalibrera", action="store_true", help="öppna frekvenskalibreringen direkt")
+    p.add_argument("--kalibrera", nargs="?", const="oppna", choices=["oppna", "dab"],
+                   help="öppna frekvenskalibreringen direkt (--kalibrera dab startar mätningen mot DAB)")
     p.add_argument("--analysera", metavar="FREKVENS",
                    help="analysera signalen på FREKVENS i fliken Signalanalys (t.ex. 99.77 eller 14074k)")
     p.add_argument("--flik", choices=["signallogg", "bokmarken", "skanner", "avkodat", "analys"], help="flik att visa längst ner")

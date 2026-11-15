@@ -235,14 +235,18 @@ class Flaggor:
                 self.hamta(nyckel, addr)
         threading.Thread(target=arbeta, name="KiwiFlaggorStopp", daemon=True).start()
 
-    def vanta_pa_hamtning(self, nyckel, timeout=70.0):
-        """Väntar tills flagghämtningen för Kiwin är klar, så att ljudkanalen inte öppnas samtidigt."""
-        slut = time.monotonic() + timeout
+    def vanta_pa_hamtning(self, nyckel, timeout=5.0, cancel=None):
+        """Väntar kort på flagghämtning så att ljudkanalen inte öppnas samtidigt som DX-flagghantering.
+        Blockerar inte start länge; timeout/cancel avbryter väntan."""
+        slut = time.monotonic() + max(0.0, float(timeout))
         vantade = nyckel in self._hamtar
         while nyckel in self._hamtar and time.monotonic() < slut:
-            time.sleep(0.2)
-        if vantade:
-            time.sleep(1)     # KiwiSDR tar inte emot ljudet direkt efter flaggkanalen (0,5 s kopplade ner)
+            if cancel and cancel():
+                return False
+            time.sleep(0.1)
+        if vantade and nyckel not in self._hamtar and not (cancel and cancel()):
+            time.sleep(0.3)     # kort paus efter flaggkanal; KiwiSDR kan behöva en stund
+        return nyckel not in self._hamtar
 
     def _hamta(self, nyckel, addr):
         import kiwisdr
