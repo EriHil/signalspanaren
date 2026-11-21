@@ -45,6 +45,7 @@ Starta från programmenyn / skrivbordet, eller i terminalen:  signalspanaren
   signalspanaren --ais               Slå på AIS-avkodning (fartyg)
   signalspanaren --aprs              Slå på APRS-avkodning (144,800 MHz)
   signalspanaren --ft8               Slå på FT8/FT4-avkodning (läget USB)
+  signalspanaren --radioklocka       Slå på radioklockan (DCF77, MSF, TDF, WWVB, JJY)
   signalspanaren --flik avkodat      Visa fliken Avkodat (signallogg, bokmarken, analys)
   signalspanaren --analysera 14.074  Analysera signalen på frekvensen i fliken
                                     Signalanalys (MHz om ingen enhet)
@@ -484,6 +485,19 @@ Starta från programmenyn / skrivbordet, eller i terminalen:  signalspanaren
                         position. Datorns klocka måste gå rätt (NTP). Med en
                         KiwiSDR blir DT något positivt av fördröjningen över nätet.
                         Känslighet: ca −20 dB (WSJT-X klarar ca 1–3 dB mer).
+  Radioklocka ......... tid och datum från tidssignalerna på långvåg: DCF77
+                        77,5 kHz (Tyskland), MSF 60 kHz (Storbritannien), TDF
+                        162 kHz (Frankrike), WWVB 60 kHz (USA) och JJY 40/60 kHz
+                        (Japan). Välj vilken station 60 kHz är (MSF i Europa).
+                        Tryck "Gå till DCF77" eller ställ in frekvensen (vilket
+                        läge som helst). Sekundpulsen hittas efter ca 15 s, och
+                        första tiden kommer när en hel minut tagits emot efter
+                        minutmarkören (1–2 minuter). Varje minut kontrolleras med
+                        paritet. Statusraden och fliken Avkodat visar tiden och
+                        hur mycket datorns klocka skiljer sig från stationen
+                        (inklusive mottagarens fördröjning, med en KiwiSDR ca
+                        0,1–0,5 s). Långvåg kräver en KiwiSDR eller direktsampling.
+                        RBU (66,67 kHz) och PCSK-225 avkodas inte.
   Signalloggen känner igen kända signaltyper på frekvensen, t.ex. ACARS, VDL2,
   AIS, APRS, ADS-B, nödfrekvenserna 121,5/243,0, PMR446, vädersatelliter,
   FT8, UVB-76, militärflyg UHF och Rakel/TETRA. Övertoner av dongelns kristall

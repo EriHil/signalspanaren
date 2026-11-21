@@ -265,6 +265,7 @@ try:
     import dspfilter
     import wdsp
     import ft8avkodare
+    import radioklocka
     import flaggor
     import signatur
     import pejl_tdoa
@@ -411,7 +412,7 @@ DEFAULT_CONF = {
     "kiwi_auto_gain": True, "kiwi_gain": 65.0, "auto_sideband": True, "auto_band": True, "flaggor_kiwi": True, "flaggor_visa": True, "flaggor_ref": True,
     "dsp_shape": "SHARP", "pbt_lo": 0.0, "pbt_hi": 0.0, "nb_on": False, "nb_level": 50, "nb_depth": 8,
     "nb_width": 20, "nr_on": False, "nr_level": 6, "anotch_on": False, "mnotch_on": False,
-    "ft8": False, "ft8_lage": "AUTO", "nr_typ": "NR1", "emnr_gain": "GAMMA", "emnr_npe": "OSMS", "emnr_ae": True, "am_det": "ENV",
+    "ft8": False, "ft8_lage": "AUTO", "radioklocka": False, "rk_60": "MSF", "nr_typ": "NR1", "emnr_gain": "GAMMA", "emnr_npe": "OSMS", "emnr_ae": True, "am_det": "ENV",
     "mnotch_freq": 1000.0, "mnotch_width": "M", "tone_hpf": 0, "tone_lpf": 0, "tone_bass": 0, "tone_treble": 0,
     "direct": 0, "biast": False, "freq": 100.0e6, "mode": "WFM", "bw": None, "squelch": -150.0,
     "volume": 80, "step_idx": 0, "db_min": -100.0, "db_max": -20.0, "zoom": 1, "spec_frac": 0.35,
@@ -1208,6 +1209,7 @@ class Engine:
         self.spec_q = deque(maxlen=32)
         self.decoders = None        # avkodare.DecoderHub
         self.ft8 = None             # ft8avkodare.Ft8Avkodare (får USB-ljudet)
+        self.radioklocka = None     # radioklocka.RadioKlocka (får basbandet på tidssignalens frekvens)
         self.dsd = None             # dsd.DsdFme – igång bara i läget DIG
         self.dsd_system = "auto"
         self._dsd_retry = 0.0
@@ -1755,6 +1757,8 @@ class Engine:
             a = self._tetra_block(y, c + off, len(y) // D2)
         else:
             y = self.dec2(y)
+            if self.radioklocka is not None and self.radioklocka.enabled:
+                self.radioklocka.feed(y, time.time(), c + off)   # DCF77/MSF/TDF …: basband före BFO och filter
             if mode == "CW":
                 m = np.arange(len(y))
                 wb = 2 * np.pi * CW_TONE / AF
@@ -6891,6 +6895,10 @@ def run_gui(args):
             self.ft8.enabled = bool(conf.get("ft8", False))
             self.ft8.lage = conf.get("ft8_lage", "AUTO") if conf.get("ft8_lage") in ("AUTO", "FT8", "FT4") else "AUTO"
             e.ft8 = self.ft8
+            self.rklocka = radioklocka.RadioKlocka(AF, lambda m: GLib.idle_add(self._on_decoded, m))
+            self.rklocka.enabled = bool(conf.get("radioklocka", False))
+            self.rklocka.prefer60 = conf.get("rk_60", "MSF") if conf.get("rk_60") in ("MSF", "WWVB", "JJY60") else "MSF"
+            e.radioklocka = self.rklocka
             self.signatur = signatur.SignaturDB(STATE_DIR)
             self._last_sig = None
             self.analyzer = analys.Analyzer(SR, os.path.join(CONF_DIR, "signaler.json"))
@@ -7374,12 +7382,18 @@ def run_gui(args):
             self._combo(g, "FT8/FT4-läge", ["Automatiskt efter frekvens", "Alltid FT8", "Alltid FT4"],
                         lagen.index(c.get("ft8_lage")) if c.get("ft8_lage") in lagen else 0,
                         lambda i: self._on_ft8_lage(lagen[i]))
+            self._switch(g, "Radioklocka (DCF77, MSF, TDF, WWVB, JJY)", c.get("radioklocka", False), self._on_rklocka,
+                         "Avkodar tid och datum från tidssignalen på den inställda frekvensen (långvåg)")
+            st60 = ["MSF", "WWVB", "JJY60"]
+            self._combo(g, "Station på 60 kHz", ["MSF (Storbritannien)", "WWVB (USA)", "JJY (Japan)"],
+                        st60.index(c.get("rk_60")) if c.get("rk_60") in st60 else 0, self._on_rk60)
             self.acars_row = Adw.ActionRow(title="Status", subtitle="av")
             g.add(self.acars_row)
             self._button(g, "Gå till ACARS (131,7 MHz)", lambda: self._goto_decoder("ACARS"))
             self._button(g, "Gå till AIS (162 MHz)", lambda: self._goto_decoder("AIS"))
             self._button(g, "Gå till APRS (144,800 MHz)", lambda: self._goto_decoder("APRS"))
             self._button(g, "Gå till FT8 (närmaste band, USB)", self._goto_ft8)
+            self._button(g, "Gå till DCF77 (77,5 kHz)", lambda: self._goto_rklocka(77.5e3))
             self._button(g, "📊 Aktivitetskarta", self._open_activity).set_tooltip_text("Värmekarta över ett band")
             self._button(g, "🚢 Visa fartyg på karta (AIS)", self._open_ship_map)
             self._button(g, "✈ Öppna Flygradar (ADS-B, 1090 MHz)", self._open_radar)
@@ -9837,6 +9851,34 @@ def run_gui(args):
                 self.conf["bw"] = 3000
                 self.bw_row.set_value(3000)
 
+        def _on_rklocka(self, v):
+            self.conf["radioklocka"] = bool(v)
+            self.rklocka.enabled = bool(v)
+            log.info("Radioklocka %s", "på" if v else "av")
+            if v and radioklocka.station_for(self.freq, self.rklocka.prefer60) is None:
+                self.toast("Ställ in en tidssignal, t.ex. DCF77 77,5 kHz, MSF 60 kHz eller TDF 162 kHz")
+
+        def _on_rk60(self, i):
+            v = ("MSF", "WWVB", "JJY60")[i]
+            self.conf["rk_60"] = v
+            self.rklocka.prefer60 = v
+
+        def _goto_rklocka(self, f):
+            if not self.rklocka.enabled:
+                self._on_rklocka(True)
+                self.toast("Radioklockan påslagen – första tiden kommer efter 1–2 minuter")
+            if self.conf.get("source") == "rtl" and not self.conf.get("direct"):
+                self.toast("Långvåg kräver direktsampling (Q-gren) med RTL-dongeln, eller en KiwiSDR")
+            self.tune(f, "AM")
+
+        def _rk_status(self):
+            if not self.rklocka.enabled:
+                return []
+            s = self.rklocka.status
+            if not s.get("station"):
+                return ["Radioklocka: " + s.get("text", "")]
+            return [f"{s['station']}: {s['text']}"]
+
         def _goto_decoder(self, kind):
             f, m = self.DEC_TUNE[kind]
             if not self.hub.enabled[kind]:
@@ -10323,12 +10365,14 @@ def run_gui(args):
                     st = h.stats[k]
                     lines.append(f"{k}: " + (", ".join(f"{f / 1e6:.3f}" for f in chs) if chs else "utanför fönstret")
                                  + f" – {st['decoded']} avkodade, {st['bursts']} skurar")
-                self.acars_row.set_subtitle("\n".join(lines + self._ft8_status()))
-            elif self.ft8.enabled and e.running:
-                self.acars_row.set_subtitle("\n".join(self._ft8_status()))
+                self.acars_row.set_subtitle("\n".join(lines + self._ft8_status() + self._rk_status()))
+            elif (self.ft8.enabled or self.rklocka.enabled) and e.running:
+                self.acars_row.set_subtitle("\n".join(self._ft8_status() + self._rk_status()))
             else:
                 if self.ft8.enabled:
                     on = on + ["FT8"]
+                if self.rklocka.enabled:
+                    on = on + ["radioklocka"]
                 self.acars_row.set_subtitle(("på (" + ", ".join(on) + ") – starta mottagningen") if on else "av")
             self.btn_skip.set_visible(self.scanner.active)
             self.sugg_row.set_subtitle(", ".join(fmt_mhz(f) for f in self.suggested[-8:]) + " MHz"
@@ -10489,6 +10533,8 @@ def run_gui(args):
                 conf["aprs"] = True
             if a.ft8:
                 conf["ft8"] = True
+            if a.radioklocka:
+                conf["radioklocka"] = True
             if a.direktsampling:
                 conf["direct"] = {"av": 0, "i": 1, "q": 2}[a.direktsampling]
             if a.squelch is not None:
@@ -10811,6 +10857,7 @@ def selftest(seconds=4.0):
         iq_ok = False
     try:
         iq_ok &= ft8avkodare.selftest()
+        iq_ok &= radioklocka.selftest()
     except Exception as ex:
         print(f"  FT8/FT4-avkodare: FEL ({ex})")
         iq_ok = False
@@ -10866,6 +10913,7 @@ def main():
     p.add_argument("--ais", action="store_true", help="slå på AIS-avkodning (fartyg)")
     p.add_argument("--aprs", action="store_true", help="slå på APRS-avkodning")
     p.add_argument("--ft8", action="store_true", help="slå på FT8/FT4-avkodning (läget USB)")
+    p.add_argument("--radioklocka", action="store_true", help="slå på radioklockan (DCF77, MSF, TDF, WWVB, JJY)")
     p.add_argument("--tetra-avkodning", action="store_true",
                    help="öppna TETRA-avkodningsfönstret direkt")
     p.add_argument("--direktsampling", choices=["av", "i", "q"], help="direktsampling för HF (q för RTL-SDR v3/NESDR)")

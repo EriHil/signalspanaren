@@ -120,7 +120,7 @@ fi
 mkdir -p "$DEST" "$BIN" "$APPS" "$ICONS" "$STATE"
 install -m 755 "$SRC/signalspanaren.py" "$DEST/signalspanaren.py"
 install -m 644 "$SRC/avkodare.py" "$SRC/adsb.py" "$SRC/kartvy.py" "$SRC/aktivitet.py" "$SRC/analys.py" "$SRC/bevis.py" \
-  "$SRC/analysavkodare.py" "$SRC/iqfil.py" "$SRC/kiwisdr.py" "$SRC/dspfilter.py" "$SRC/wdsp.py" "$SRC/wdsp_tabeller.py" "$SRC/ft8avkodare.py" "$SRC/dsd.py" "$SRC/tetra.py" "$SRC/flaggor.py" "$SRC/webbmottagare.py" "$SRC/signaldb.py" "$SRC/ai.py" "$SRC/signatur.py" "$SRC/pejl_tdoa.py" "$SRC/dabkal.py" "$SRC/frontpanel.py" "$SRC/skarm.py" "$SRC/MANUAL.txt" "$DEST/"
+  "$SRC/analysavkodare.py" "$SRC/iqfil.py" "$SRC/kiwisdr.py" "$SRC/dspfilter.py" "$SRC/wdsp.py" "$SRC/wdsp_tabeller.py" "$SRC/ft8avkodare.py" "$SRC/radioklocka.py" "$SRC/dsd.py" "$SRC/tetra.py" "$SRC/flaggor.py" "$SRC/webbmottagare.py" "$SRC/signaldb.py" "$SRC/ai.py" "$SRC/signatur.py" "$SRC/pejl_tdoa.py" "$SRC/dabkal.py" "$SRC/frontpanel.py" "$SRC/skarm.py" "$SRC/MANUAL.txt" "$DEST/"
 install -m 755 "$SRC/adsb_karta.py" "$DEST/adsb_karta.py"
 install -m 755 "$SRC/installera.sh" "$DEST/installera.sh"
 install -m 644 "$SRC/$APP_ID.svg" "$ICONS/$APP_ID.svg"

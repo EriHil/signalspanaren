@@ -36,6 +36,11 @@
 
 ## Ej släppt
 
+- **Radioklocka** (ny fil `radioklocka.py`). Programmet avkodar tid och datum från långvågens tidssignaler: DCF77 (77,5 kHz), MSF (60 kHz), TDF (162 kHz), WWVB (60 kHz) och JJY (40/60 kHz).
+  - **Användning**: slå på brytaren **Radioklocka** under Avkodare och ställ in stationens frekvens, eller tryck **Gå till DCF77**.
+  - **Visning**: tiden kommer efter 1–2 minuter. Den visas i statusraden och i fliken Avkodat, tillsammans med hur mycket datorns klocka skiljer sig från stationen.
+  - **Grund**: tidskoderna följer SDRangels Radio Clock (GPL-3). Signalbehandlingen är egen. Sekundfasen hittas genom att vika signalen över 40 s, och ett smalt filter (±12 Hz) tar bort störningar nära bärvågen. Varje minut kontrolleras med paritet.
+  - **Prov via KiwiSDR**: DCF77, MSF och TDF avkodades rätt, och datorns klocka låg +0,1–0,25 s mot stationerna, med Kiwins fördröjning inräknad. WWVB och JJY är bara provade syntetiskt.
 - **FT8- och FT4-avkodning** (ny fil `ft8avkodare.py`). Avkodaren slås på med brytaren **FT8/FT4** under Avkodare i sidopanelen, med knappen **Gå till FT8** eller med `--ft8`. Den läser den inställda USB-kanalen och avkodar varje period (15 s för FT8, 7,5 s för FT4) när perioden är slut. FT4 väljs automatiskt på FT4-frekvenserna.
   - **Visning**: meddelandena hamnar i fliken Avkodat med avsändare, mottagare eller CQ, kategori, SNR, DT och lokatorns position.
   - **Grund**: protokollet följer WSJT-X via ft8mon i SDRangel (GPL-3). Det omfattar Costas-synk, LDPC(174,91) med belief propagation, CRC-14 och alla meddelandetyper. Avkodade signaler subtraheras, och sökningen körs igen för svagare signaler. Koherenta metriker över 2–3 symboler används som i WSJT-X.
