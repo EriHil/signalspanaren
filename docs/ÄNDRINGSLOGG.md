@@ -36,6 +36,11 @@
 
 ## Ej släppt
 
+- **Synkron AM (SAM) och brusreducering NR2 (EMNR) från WDSP.** Båda är porterade från WDSP i SDRangel (Warren Pratt NR0V, GPL-2 eller senare) till nya filen `wdsp.py`.
+  - **AM-detektor** i DSP-panelen: Envelop (som förut), SAM med båda sidbanden, eller SAM med bara nedre eller övre sidbandet. SAM låser på bärvågen inom ±2 kHz. I prov med riktig rundradio från en Kiwi (6150 och 6185 kHz) gav SAM cirka 25 dB mindre distorsion över ljudbandet. När bärvågen fädar sjönk distorsionen från −9,5 till −19,7 dB i syntetiskt prov. Med ett sidband dämpas det andra cirka 27 dB.
+  - **NR-typ**: NR1 (den tidigare Wienerreduceringen) eller NR2 (EMNR) med förstärkning Linjär/Log/Gamma, brusskattning OSMS/MMSE och artefaktfilter. Gamma, OSMS och artefaktfiltret är standard, som i SDRangel. NR2 sänkte brusgolvet i svaga partier 6,6 dB, mot 3,2 dB för NR1. NR2 fördröjer ljudet cirka 85 ms och behöver cirka 2 s för att lära sig bruset.
+  - **Processortid**: SAM och NR2 kostar tillsammans cirka 2 ms per block, mot en gräns på 42,7 ms.
+
 - **Rättat: CW-avkodningen (och allt annat) laggade med KiwiSDR.** DSP-tråden hann inte med (60–70 ms per block mot 42,7 ms tillåtet), så kön mot Kiwin fylldes till 1 s och data kastades – tecknen hackades sönder och kom sent. Kiwins 12 kS/s räknas nu upp till full takt med en enda FFT (omsampling och brus utanför bandet i samma steg), FIR-decimeringen i demodulatorn räknar bara de sampel som behålls (polyfas), och blandningen återanvänder en färdig rotator i complex64. En Kiwi-kedja tar 13 ms per block i stället för 22 ms med ledig dator, och ungefär hälften så lång tid under last. Huvudorsaken 2026-11-08 var att Ollama körde på CPU (cirka 390 % CPU) samtidigt.
 
 ## 2.12.1 (2026-11-08)

@@ -379,8 +379,18 @@ Starta från programmenyn / skrivbordet, eller i terminalen:  signalspanaren
   • PBT nedre/övre kant – flytta filterkanterna var för sig för att skära
     bort en störning på ena sidan. Båda lika = flytta hela passbandet.
     Ny bandbredd nollställer PBT.
-  • Brusreducering (NR) 1–15 – börja kring 4–8. För hög nivå ger
-    "undervattensljud".
+  • AM-detektor – Envelop (vanlig AM) eller SAM (synkron AM från WDSP).
+    SAM låser på bärvågen inom ±2 kHz och ger mindre distorsion när
+    bärvågen fädar på kortvåg. "Bara nedre/övre sidbandet" tar bort
+    störningar från en granne på andra sidan bärvågen.
+  • Brusreducering (NR) – välj NR-typ:
+    NR1 (Wiener) med nivå 1–15 – börja kring 4–8. För hög nivå ger
+    "undervattensljud". Kort fördröjning (ca 43 ms).
+    NR2 (EMNR från WDSP/SDRangel) – tar bort mer brus med mindre
+    vattenljud, behöver ca 2 s för att lära sig bruset och fördröjer
+    ljudet ca 85 ms. Förstärkning Gamma och brusskattning OSMS är
+    standard; MMSE följer ett brus som ändras snabbare. Artefaktfiltret
+    jämnar ut pipande rester.
   • Auto-notch – tar bort visslande bärvågor. Manuell notch – välj
     ljudfrekvens och bredd W/M/N.
   • Störningsblankare (NB) – mot tändstörningar/elstängsel; ha den av annars.

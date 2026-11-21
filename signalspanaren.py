@@ -263,6 +263,7 @@ try:
     import kiwisdr
     import webbmottagare
     import dspfilter
+    import wdsp
     import flaggor
     import signatur
     import pejl_tdoa
@@ -409,6 +410,7 @@ DEFAULT_CONF = {
     "kiwi_auto_gain": True, "kiwi_gain": 65.0, "auto_sideband": True, "auto_band": True, "flaggor_kiwi": True, "flaggor_visa": True, "flaggor_ref": True,
     "dsp_shape": "SHARP", "pbt_lo": 0.0, "pbt_hi": 0.0, "nb_on": False, "nb_level": 50, "nb_depth": 8,
     "nb_width": 20, "nr_on": False, "nr_level": 6, "anotch_on": False, "mnotch_on": False,
+    "nr_typ": "NR1", "emnr_gain": "GAMMA", "emnr_npe": "OSMS", "emnr_ae": True, "am_det": "ENV",
     "mnotch_freq": 1000.0, "mnotch_width": "M", "tone_hpf": 0, "tone_lpf": 0, "tone_bass": 0, "tone_treble": 0,
     "direct": 0, "biast": False, "freq": 100.0e6, "mode": "WFM", "bw": None, "squelch": -150.0,
     "volume": 80, "step_idx": 0, "db_min": -100.0, "db_max": -20.0, "zoom": 1, "spec_frac": 0.35,
@@ -1193,6 +1195,12 @@ class Engine:
         self.mnotch_width = "M"
         self.mnotch = dspfilter.ManualNotch(AF)
         self.snr_proc = dspfilter.SpectralNR(AF)
+        self.emnr_on = False         # NR2: EMNR från WDSP (wdsp.py), i stället för SpectralNR:s NR
+        self.emnr = wdsp.Emnr(AF)
+        self._emnr_primed = False
+        self.am_det = "ENV"          # AM-detektor: ENV (envelop) eller SAM-sidband BADA/USB/LSB (wdsp.py)
+        self.sam = wdsp.SamDemod(AF)
+        self._sam_primed = False
         self.source = None
         self.thread = None
         self.running = False
@@ -1760,7 +1768,15 @@ class Engine:
                 self._last = y[-1]
                 a = np.angle(y * np.conj(prev)) * (0.6 / (2 * np.pi * 5000 / AF))
             elif mode == "AM":
-                a = np.abs(y)
+                if self.am_det != "ENV" and len(y) % wdsp.SamDemod.DEC == 0:
+                    self.sam.sidband = self.am_det
+                    a = self.sam.process(y)          # synkron AM (PLL), valfritt ett sidband
+                    self._sam_primed = True
+                else:
+                    if self._sam_primed:
+                        self.sam.reset()
+                        self._sam_primed = False
+                    a = np.abs(y)
             else:
                 a = y.real
             if mode != "DIG":
@@ -1773,6 +1789,12 @@ class Engine:
                     self.mnotch.configure(self.mnotch_freq, self.mnotch_width)
                     a = self.mnotch.process(a)
                 a = self.snr_proc.process(a)            # brusreducering / auto-notch (gör inget när de är av)
+                if self.emnr_on:
+                    a = self.emnr.process(a)            # NR2 (EMNR), före AGC som i WDSP
+                    self._emnr_primed = True
+                elif self._emnr_primed:
+                    self.emnr.reset()
+                    self._emnr_primed = False
                 if mode != "NFM":
                     a = self._agc(a)
         if not self.sq_open and mode not in ("DIG", "TETRA"):    # digitalt tal styrs av synken, inte av bärvågsnivån
@@ -8132,8 +8154,14 @@ def run_gui(args):
             e.pbt_lo, e.pbt_hi = float(c.get("pbt_lo", 0.0)), float(c.get("pbt_hi", 0.0))
             e.nb_on = bool(c.get("nb_on"))
             e.nb.level, e.nb.depth, e.nb.width = int(c.get("nb_level", 50)), int(c.get("nb_depth", 8)), int(c.get("nb_width", 20))
-            e.snr_proc.nr = bool(c.get("nr_on"))
+            emnr = c.get("nr_typ", "NR1") == "EMNR"
+            e.snr_proc.nr = bool(c.get("nr_on")) and not emnr
             e.snr_proc.nr_level = int(c.get("nr_level", 6))
+            e.emnr_on = bool(c.get("nr_on")) and emnr
+            e.emnr.gain_method = c.get("emnr_gain") if c.get("emnr_gain") in wdsp.EMNR_GAIN else "GAMMA"
+            e.emnr.npe_method = c.get("emnr_npe") if c.get("emnr_npe") in wdsp.EMNR_NPE else "OSMS"
+            e.emnr.ae_run = bool(c.get("emnr_ae", True))
+            e.am_det = c.get("am_det") if c.get("am_det") in ("ENV",) + wdsp.SAM_SIDBAND else "ENV"
             e.snr_proc.notch = bool(c.get("anotch_on"))
             e.mnotch_on = bool(c.get("mnotch_on"))
             e.mnotch_freq = float(c.get("mnotch_freq", 1000.0))
@@ -8227,9 +8255,34 @@ def run_gui(args):
                                          lambda v: self._dsp_set("pbt_hi", float(v)),
                                          "Flyttar filtrets övre kant. Båda lika = flytta hela passbandet")
             self._button(g, "Nollställ PBT", self._pbt_reset)
+            am_det = ["ENV"] + list(wdsp.SAM_SIDBAND)
+            r = self._combo(g, "AM-detektor", ["Envelop – vanlig AM", "SAM – synkron, båda sidbanden",
+                                               "SAM – bara nedre sidbandet (LSB)", "SAM – bara övre sidbandet (USB)"],
+                            am_det.index(c.get("am_det")) if c.get("am_det") in am_det else 0,
+                            lambda i: self._dsp_set("am_det", am_det[i]))
+            r.set_tooltip_text("SAM låser på bärvågen (±2 kHz) och ger mindre distorsion vid fädning på kortvåg. "
+                               "Ett sidband tar bort störningar på andra sidan bärvågen. Gäller läget AM.")
             self._switch(g, "Brusreducering (NR)", c.get("nr_on", False), lambda v: self._dsp_set("nr_on", v))
-            self._spin(g, "NR-nivå", 1, 15, 1, c.get("nr_level", 6), 0, lambda v: self._dsp_set("nr_level", int(v)),
-                       "Högre = mer dämpning av bruset (men risk för ”undervattensljud”)")
+            typer = ["NR1", "EMNR"]
+            r = self._combo(g, "NR-typ", ["NR1 – Wiener, kort fördröjning", "NR2 – EMNR från WDSP, bäst på tal"],
+                            typer.index(c.get("nr_typ")) if c.get("nr_typ") in typer else 0,
+                            lambda i: self._dsp_set("nr_typ", typer[i]))
+            r.set_tooltip_text("NR2 (EMNR) är brusreduceringen från WDSP/SDRangel. Den tar bort mer brus med mindre "
+                               "”vattenljud”, men fördröjer ljudet ca 85 ms (NR1 ca 43 ms)")
+            self._spin(g, "NR-nivå (NR1)", 1, 15, 1, c.get("nr_level", 6), 0, lambda v: self._dsp_set("nr_level", int(v)),
+                       "Högre = mer dämpning av bruset (men risk för ”undervattensljud”). Gäller NR1")
+            gains = list(wdsp.EMNR_GAIN)
+            r = self._combo(g, "NR2-förstärkning", ["Linjär", "Log", "Gamma (tränad, standard)"],
+                            gains.index(c.get("emnr_gain")) if c.get("emnr_gain") in gains else 2,
+                            lambda i: self._dsp_set("emnr_gain", gains[i]))
+            r.set_tooltip_text("Hur EMNR räknar dämpningen per frekvens. Gamma använder WDSP:s tränade tabeller")
+            npes = list(wdsp.EMNR_NPE)
+            r = self._combo(g, "NR2-brusskattning", ["OSMS – minimistatistik (standard)", "MMSE – följer bruset snabbare"],
+                            npes.index(c.get("emnr_npe")) if c.get("emnr_npe") in npes else 0,
+                            lambda i: self._dsp_set("emnr_npe", npes[i]))
+            r.set_tooltip_text("OSMS är stabil i jämnt brus. MMSE hänger med bättre när bruset ändras (QSB, störningar)")
+            self._switch(g, "NR2-artefaktfilter", c.get("emnr_ae", True), lambda v: self._dsp_set("emnr_ae", v),
+                         "Jämnar ut ”musikaliskt brus” (pipande rester) när det mesta dämpas")
             self._switch(g, "Auto-notch (AN)", c.get("anotch_on", False), lambda v: self._dsp_set("anotch_on", v),
                          "Tar bort stillastående toner (bärvågor, visslingar)")
             self._switch(g, "Manuell notch (MN)", c.get("mnotch_on", False), lambda v: self._dsp_set("mnotch_on", v))
