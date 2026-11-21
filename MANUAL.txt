@@ -44,6 +44,7 @@ Starta från programmenyn / skrivbordet, eller i terminalen:  signalspanaren
   signalspanaren --acars             Slå på ACARS-avkodning (flygplan)
   signalspanaren --ais               Slå på AIS-avkodning (fartyg)
   signalspanaren --aprs              Slå på APRS-avkodning (144,800 MHz)
+  signalspanaren --ft8               Slå på FT8/FT4-avkodning (läget USB)
   signalspanaren --flik avkodat      Visa fliken Avkodat (signallogg, bokmarken, analys)
   signalspanaren --analysera 14.074  Analysera signalen på frekvensen i fliken
                                     Signalanalys (MHz om ingen enhet)
@@ -471,6 +472,18 @@ Starta från programmenyn / skrivbordet, eller i terminalen:  signalspanaren
                         "Visa på karta" (öppnar OpenStreetMap) när det finns
                         en position.
                         Sparas också i ~/.local/state/signalspanaren/avkodat.jsonl
+  FT8/FT4 ............. amatörradio, digitala QSO:n (8-FSK 15 s och 4-FSK 7,5 s).
+                        Avkodar den inställda USB-kanalen: tryck "Gå till FT8"
+                        (närmaste band, t.ex. 7,074 eller 14,074 MHz) eller ställ
+                        in själv. FT4 väljs automatiskt på FT4-frekvenserna
+                        (t.ex. 7,0475 och 14,080 MHz). Bandbredd 3000 Hz tar med
+                        hela FT8-delen (200–3200 Hz). Varje period avkodas när
+                        den är slut, så meddelandena kommer ca 1–4 s efter
+                        periodens slut. Visar avsändare, mottagare/CQ, kategori
+                        (CQ, lokator, rapport, kvittens …), SNR, DT och lokatorns
+                        position. Datorns klocka måste gå rätt (NTP). Med en
+                        KiwiSDR blir DT något positivt av fördröjningen över nätet.
+                        Känslighet: ca −20 dB (WSJT-X klarar ca 1–3 dB mer).
   Signalloggen känner igen kända signaltyper på frekvensen, t.ex. ACARS, VDL2,
   AIS, APRS, ADS-B, nödfrekvenserna 121,5/243,0, PMR446, vädersatelliter,
   FT8, UVB-76, militärflyg UHF och Rakel/TETRA. Övertoner av dongelns kristall

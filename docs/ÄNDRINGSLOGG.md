@@ -36,6 +36,12 @@
 
 ## Ej släppt
 
+- **FT8- och FT4-avkodning** (ny fil `ft8avkodare.py`). Avkodaren slås på med brytaren **FT8/FT4** under Avkodare i sidopanelen, med knappen **Gå till FT8** eller med `--ft8`. Den läser den inställda USB-kanalen och avkodar varje period (15 s för FT8, 7,5 s för FT4) när perioden är slut. FT4 väljs automatiskt på FT4-frekvenserna.
+  - **Visning**: meddelandena hamnar i fliken Avkodat med avsändare, mottagare eller CQ, kategori, SNR, DT och lokatorns position.
+  - **Grund**: protokollet följer WSJT-X via ft8mon i SDRangel (GPL-3). Det omfattar Costas-synk, LDPC(174,91) med belief propagation, CRC-14 och alla meddelandetyper. Avkodade signaler subtraheras, och sökningen körs igen för svagare signaler. Koherenta metriker över 2–3 symboler används som i WSJT-X.
+  - **Prov med riktig trafik**: 20 m via KiwiSDR gav 32 och 21 meddelanden per period (SK3JR) och 44 och 39 (Kuopio). QSO:n hängde ihop mellan perioderna. Inga felavkodningar i syntetiska prov.
+  - **Känslighet**: ungefär −20 dB, vilket är 1–3 dB sämre än WSJT-X.
+  - **Avkodningstid**: 1,5–4 s per period.
 - **Synkron AM (SAM) och brusreducering NR2 (EMNR) från WDSP.** Båda är porterade från WDSP i SDRangel (Warren Pratt NR0V, GPL-2 eller senare) till nya filen `wdsp.py`.
   - **AM-detektor** i DSP-panelen: Envelop (som förut), SAM med båda sidbanden, eller SAM med bara nedre eller övre sidbandet. SAM låser på bärvågen inom ±2 kHz. I prov med riktig rundradio från en Kiwi (6150 och 6185 kHz) gav SAM cirka 25 dB mindre distorsion över ljudbandet. När bärvågen fädar sjönk distorsionen från −9,5 till −19,7 dB i syntetiskt prov. Med ett sidband dämpas det andra cirka 27 dB.
   - **NR-typ**: NR1 (den tidigare Wienerreduceringen) eller NR2 (EMNR) med förstärkning Linjär/Log/Gamma, brusskattning OSMS/MMSE och artefaktfilter. Gamma, OSMS och artefaktfiltret är standard, som i SDRangel. NR2 sänkte brusgolvet i svaga partier 6,6 dB, mot 3,2 dB för NR1. NR2 fördröjer ljudet cirka 85 ms och behöver cirka 2 s för att lära sig bruset.
