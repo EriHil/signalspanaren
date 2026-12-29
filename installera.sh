@@ -118,12 +118,25 @@ fi
 
 # ── 3. Programfiler ─────────────────────────────────────────────────
 mkdir -p "$DEST" "$BIN" "$APPS" "$ICONS" "$STATE"
+MODULER=(avkodare.py adsb.py kartvy.py aktivitet.py analys.py bevis.py analysavkodare.py iqfil.py kiwisdr.py dspfilter.py wdsp.py wdsp_tabeller.py ft8avkodare.py radioklocka.py dsd.py tetra.py flaggor.py webbmottagare.py signaldb.py ai.py signatur.py pejl_tdoa.py dabkal.py frontpanel.py skarm.py)
 install -m 755 "$SRC/signalspanaren.py" "$DEST/signalspanaren.py"
-install -m 644 "$SRC/avkodare.py" "$SRC/adsb.py" "$SRC/kartvy.py" "$SRC/aktivitet.py" "$SRC/analys.py" "$SRC/bevis.py" \
-  "$SRC/analysavkodare.py" "$SRC/iqfil.py" "$SRC/kiwisdr.py" "$SRC/dspfilter.py" "$SRC/wdsp.py" "$SRC/wdsp_tabeller.py" "$SRC/ft8avkodare.py" "$SRC/radioklocka.py" "$SRC/dsd.py" "$SRC/tetra.py" "$SRC/flaggor.py" "$SRC/webbmottagare.py" "$SRC/signaldb.py" "$SRC/ai.py" "$SRC/signatur.py" "$SRC/pejl_tdoa.py" "$SRC/dabkal.py" "$SRC/frontpanel.py" "$SRC/skarm.py" "$SRC/MANUAL.txt" "$DEST/"
+for f in "${MODULER[@]}"; do install -m 644 "$SRC/$f" "$DEST/$f"; done
+install -m 644 "$SRC/MANUAL.txt" "$DEST/MANUAL.txt"
 install -m 755 "$SRC/adsb_karta.py" "$DEST/adsb_karta.py"
 install -m 755 "$SRC/installera.sh" "$DEST/installera.sh"
 install -m 644 "$SRC/$APP_ID.svg" "$ICONS/$APP_ID.svg"
+
+# Rensa föråldrade programfiler från tidigare installationer (t.ex. borttagna moduler eller tester)
+for f in "$DEST"/*.py; do
+  [ -e "$f" ] || continue
+  b="$(basename "$f")"
+  case " signalspanaren.py adsb_karta.py ${MODULER[*]} " in
+    *" $b "*) ;;
+    *) rm -f "$f" ;;
+  esac
+done
+rm -rf "$DEST/__pycache__"
+python3 -m compileall -q "$DEST"
 
 # AI-chatten följer med som standard. Den som vill slippa den svarar nej (bara i terminal, första gången).
 if [ ! -e "$CONF/ai.json" ] && [ "$JA" = 0 ] && [ -t 0 ]; then

@@ -91,7 +91,11 @@ modules:
     build-commands:
       - install -d /app/share/signalspanaren
       - install -m644 signalspanaren.py avkodare.py adsb.py adsb_karta.py kartvy.py aktivitet.py
-        analys.py bevis.py analysavkodare.py iqfil.py kiwisdr.py dspfilter.py wdsp.py wdsp_tabeller.py ft8avkodare.py radioklocka.py dsd.py tetra.py flaggor.py webbmottagare.py signaldb.py ai.py frontpanel.py skarm.py MANUAL.txt /app/share/signalspanaren/
+        analys.py bevis.py analysavkodare.py iqfil.py kiwisdr.py dspfilter.py wdsp.py wdsp_tabeller.py ft8avkodare.py radioklocka.py dsd.py tetra.py flaggor.py webbmottagare.py signaldb.py ai.py signatur.py pejl_tdoa.py dabkal.py frontpanel.py skarm.py MANUAL.txt /app/share/signalspanaren/
+      - python3 -m compileall -q --invalidation-mode unchecked-hash /app/share/signalspanaren
+      - |
+        SIGNALSPANAREN_PROFIL=flatpakbygge PYTHONPATH=/app/lib/python3.14/site-packages \
+          python3 /app/share/signalspanaren/signalspanaren.py --sjalvtest
       - |
         cat > /app/bin/signalspanaren <<'EOF'
         #!/bin/sh
@@ -113,3 +117,15 @@ modules:
     sources:
       - type: dir
         path: ..
+        skip:
+          - .git
+          - __pycache__
+          - "*.pyc"
+          - "*.flatpak"
+          - build-dir
+          - .flatpak-builder
+          - .flatpak-builder-build
+          - repo
+          - docs
+          - .aider*
+          - LÄGESRAPPORT.md

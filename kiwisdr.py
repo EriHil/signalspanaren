@@ -144,6 +144,20 @@ class WebSocket:
             pass
 
 
+def _dolj_losen(addr):
+    """Döljer eventuellt lösenord i en KiwiSDR-adress för felmeddelanden."""
+    try:
+        a = (addr or "").strip()
+        if "://" not in a:
+            a = "http://" + a
+        u = urllib.parse.urlsplit(a)
+        if "@" in u.netloc:
+            return f"{u.scheme}://***@{u.netloc.rsplit('@', 1)[1]}{u.path}"
+    except ValueError:
+        pass
+    return addr
+
+
 def parse_addr(addr):
     """'http://värd:8073/', 'värd:8073', 'värd', 'lösen@värd:port' → (värd, port, lösen, säker)."""
     a = (addr or "").strip()
@@ -156,9 +170,9 @@ def parse_addr(addr):
     try:
         port = u.port
     except ValueError:
-        raise KiwiError(f"Felaktigt portnummer i KiwiSDR-adressen: {addr}")
+        raise KiwiError(f"Felaktigt portnummer i KiwiSDR-adressen: {_dolj_losen(addr)}")
     if not u.hostname:
-        raise KiwiError(f"Kan inte tolka KiwiSDR-adressen: {addr}")
+        raise KiwiError(f"Kan inte tolka KiwiSDR-adressen: {_dolj_losen(addr)}")
     secure = u.scheme in ("https", "wss")
     if port is None:
         is_kiwi_proxy = u.hostname.lower().endswith(".proxy.kiwisdr.com")

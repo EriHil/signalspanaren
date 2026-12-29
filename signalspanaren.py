@@ -495,6 +495,10 @@ def load_conf():
     try:
         with open(CONF_FILE, encoding="utf-8") as f:
             conf.update(json.load(f))
+        try:
+            os.chmod(CONF_FILE, 0o600)
+        except OSError:
+            pass
         if conf.get("bm_version", 1) < BOOKMARK_VERSION:
             have = {round(b["freq"]) for b in conf["bookmarks"]}
             new = [b for b in avkodare.EXTRA_BOOKMARKS if round(b["freq"]) not in have]
@@ -508,10 +512,24 @@ def load_conf():
     return conf
 
 
+def maskera_url(url):
+    """Döljer användarnamn/lösenord i en URL, t.ex. för loggning."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        if "@" not in p.netloc:
+            return url
+        vard = p.netloc.rsplit("@", 1)[1]
+        return urllib.parse.urlunsplit((p.scheme, "***@" + vard, p.path, p.query, p.fragment))
+    except ValueError:
+        return "***" if "@" in (url or "") else url
+
+
 def save_conf(conf):
     try:
         tmp = CONF_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(conf, f, indent=2, ensure_ascii=False)
         os.replace(tmp, CONF_FILE)
     except Exception as e:
@@ -9740,8 +9758,8 @@ def run_gui(args):
             self._refresh_ppm_row()                          # varje Kiwi har sin egen korrigering
             if self.freq > kiwisdr.KIWI_MAX_HZ or self.freq < 10e3:
                 self.tune(7.074e6, "USB")
-            log.info("Webbmottagare vald: %s (%s)", r["namn"], url)
-            self.toast(f"KiwiSDR: {r['namn'] or url}")
+            log.info("Webbmottagare vald: %s (%s)", r["namn"], maskera_url(url))
+            self.toast(f"KiwiSDR: {r['namn'] or maskera_url(url)}")
             if running:
                 GLib.timeout_add(300, lambda: self.btn_start.set_active(True) or False)
             if self.webrx_win:
