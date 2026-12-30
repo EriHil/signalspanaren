@@ -29,7 +29,7 @@ import atexit
 
 APP_NAME = "Signalspanaren"
 APP_ID = "se.eh.Signalspanaren"
-VERSION = "2.12.1"
+VERSION = "2.13.0"
 
 # Profil (miljövariabeln SIGNALSPANAREN_PROFIL, t.ex. "prov"): en provinstallation bredvid den vanliga får
 # egna mappar för inställningar, loggar och cache, eget program-ID (så att båda kan vara igång samtidigt)

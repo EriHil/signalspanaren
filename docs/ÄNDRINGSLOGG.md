@@ -34,7 +34,7 @@
 - [x] **AI-chatten: kortare och mer grundade svar.** Prompten begär högst 80 ord, skiljer mätdata från hypotes och förbjuder påhittade värden eller slutsatser om aktuell sändning utifrån en flagga. Förslag att spara kräver uttrycklig bekräftelse och förslagsfälten valideras och begränsas. Liveprov gav 59 ord, avstod från att bekräfta RAF VOLMET och lade inte till någon sparningsrad.
 - [ ] **DeepSeek i AI-chatten.** DeepSeek kan väljas som leverantör med egen API-nyckel. Chatttext, mätvärden och avkodad text skickas till DeepSeek; ljud- och IQ-data skickas inte. Kontrollera aktuella priser och datavillkor hos leverantören.
 
-## Ej släppt
+## 2.13.0 (2026-12-30)
 
 - **Rättat: rappakalja i klartextrutan på analoga signaler (2026-12-30).**
   - **Orsak:** Automatiska avkodare styrdes av den råa mätningen, som kan hoppa under uppvärmningen. En AM-signal kunde mätas som BPSK/LIN och PSK-avkodaren tolkade modulationen som PSK31/PSK63 (t.ex. gav AM 7,300 MHz texten "lCak … Leeteeee …").

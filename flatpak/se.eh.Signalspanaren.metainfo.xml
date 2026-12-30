@@ -42,6 +42,14 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="2.13.0" date="2026-12-30">
+      <description>
+        <p>Radioklocka (DCF77, MSF, TDF, WWVB, JJY), FT8/FT4-avkodning och SAM/NR2-brusreducering
+           från WDSP. Signalanalysen mäter bandbredd mer träffsäkert, visar hela signaltypsrutan
+           med dragbara delare och slutar skriva rappakalja på analoga signaler. Facitimport och
+           utökad testsvit för analysen.</p>
+      </description>
+    </release>
     <release version="2.12.1" date="2026-11-08">
       <description>
         <p>AI-chatten har fått modellval: gratis Pollinations, Groq, Gemini eller OpenRouter med
