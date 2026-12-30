@@ -67,6 +67,12 @@
 
 - **Rättat: CW-avkodningen (och allt annat) laggade med KiwiSDR.** DSP-tråden hann inte med (60–70 ms per block mot 42,7 ms tillåtet), så kön mot Kiwin fylldes till 1 s och data kastades – tecknen hackades sönder och kom sent. Kiwins 12 kS/s räknas nu upp till full takt med en enda FFT (omsampling och brus utanför bandet i samma steg), FIR-decimeringen i demodulatorn räknar bara de sampel som behålls (polyfas), och blandningen återanvänder en färdig rotator i complex64. En Kiwi-kedja tar 13 ms per block i stället för 22 ms med ledig dator, och ungefär hälften så lång tid under last. Huvudorsaken 2026-11-08 var att Ollama körde på CPU (cirka 390 % CPU) samtidigt.
 
+- **Signalanalysen: signaltypsrutan fick inte plats (2026-12-30).**
+  - **Orsak:** Signaltypsrutan klippte texten efter fyra rader, och rullistan med signaltyp + “Redigera …” låg kvar i den rullningsbara delen. När panelen var låg försvann den bakom klartextrubriken.
+  - **Rättat:** Signaltypsrutan radbryter nu hela texten och får sin naturliga höjd (100–170 px, med rullning om beskrivningen är mycket lång). Rullistan + “Redigera …” ligger överst i informationsrutan så de alltid syns. Delaren mellan diagram och informationsruta justeras automatiskt så rutan får minst sin minsta höjd.
+  - **Fönster och delare:** tydliga 12 px dragbara delare mellan vattenfall/nedre panel och mellan diagram/signaltyp, samt ett ↕-handtag längst ner i fönstret för att dra fönstrets höjd. När signalanalysen visas får nedre panelen mer plats (upp till 58 % av höjden).
+  - **Verifierat:** test i isolerad GTK-session visar hela signaltypstexten inklusive signaturraden, samt rullistan och Redigera-knappen utan klippning.
+
 ## 2.12.1 (2026-11-08)
 
 - **Byt AI-modell i chatten.** Under chattens text finns en modellväljare med Gratis (Pollinations), Groq (`openai/gpt-oss-20b` och `120b`), Gemini (Flash och Flash-Lite), OpenRouter (`qwen/qwen3.6-plus-preview:free`) och Claude. Valet sparas direkt. Groq, Gemini och OpenRouter har gratisnivåer med egen API-nyckel, som läggs in under Inställningar för AI. Varje leverantör behåller sin nyckel. Analysdata skickas till leverantören du väljer, och texten under modellvalet säger vilken. Fel från tjänsten visar när du kan försöka igen.

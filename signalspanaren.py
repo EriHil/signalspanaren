@@ -481,11 +481,19 @@ columnview.data-table { font-size: 9.5pt; }
 .analys-text { font-family: monospace; }
 .analys-text text { background: #040b10; color: #9dffcf; }
 .analys-ram { background: alpha(#6ec8dc, 0.04); border: 1px solid #1c2b39; border-radius: 8px; padding: 6px; }
+paned.delare > separator { min-width: 12px; min-height: 12px; background: alpha(currentColor, 0.18); border-radius: 4px; }
+paned.delare > separator:hover { background: alpha(@accent_color, 0.55); }
+.resize-grip { min-height: 10px; background: alpha(currentColor, 0.08); }
+.resize-grip:hover { background: alpha(@accent_color, 0.35); }
 """,
     "klassisk": """
 .analys-klass { font-size: 15pt; font-weight: bold; color: @accent_color; }
 .analys-text { font-family: monospace; }
 .analys-ram { border: 1px solid alpha(currentColor, 0.15); border-radius: 8px; padding: 6px; }
+paned.delare > separator { min-width: 12px; min-height: 12px; background: alpha(currentColor, 0.18); border-radius: 4px; }
+paned.delare > separator:hover { background: alpha(@accent_color, 0.55); }
+.resize-grip { min-height: 10px; background: alpha(currentColor, 0.08); }
+.resize-grip:hover { background: alpha(@accent_color, 0.35); }
 """,
 }
 
@@ -4802,8 +4810,7 @@ def run_gui(args):
             right.set_shrink_start_child(False)
             info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             typbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            self.kand = Gtk.Label(xalign=0, yalign=0, wrap=True, selectable=True, lines=4,
-                                  ellipsize=Pango.EllipsizeMode.END)
+            self.kand = Gtk.Label(xalign=0, yalign=0, wrap=True, selectable=True)
             self.kand.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             self.kand.add_css_class("analys-ram")
             self.kand.set_markup("<b>Signaltyp</b>\n–")
@@ -4827,11 +4834,13 @@ def run_gui(args):
             valrad = Gtk.Box(spacing=4)          # rullista och Redigera på samma rad, alltid synliga
             valrad.append(self.alt_dd)
             valrad.append(self.klassa_btn)
-            typbox.append(valrad)
             self._typ_key, self._typ_items, self._typ_busy = None, [], False
-            sw_typ = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_height=110)
+            sw_typ = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_height=100,
+                                        propagate_natural_height=True)
+            sw_typ.set_max_content_height(170)
             sw_typ.set_overlay_scrolling(False)
             sw_typ.set_child(typbox)
+            info.append(valrad)               # rullistan först – alltid synlig även när rutan klipps
             info.append(sw_typ)
             kh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
             kh.append(Gtk.Label(label="Klartext från avkodaren", xalign=0, hexpand=True, css_classes=["dim-label"]))
@@ -4860,13 +4869,15 @@ def run_gui(args):
             tv.set_top_margin(4)
             self.textview = tv
             sw2 = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
-            sw2.set_size_request(-1, 50)
+            sw2.set_size_request(-1, 35)
             sw2.set_child(tv)
             self.info_sw = sw2                   # bara klartexten rullas med, inte signaltypen
             info.append(sw2)
             right.set_end_child(info)
             right.set_shrink_end_child(False)
             right.set_position(150)
+            self._ana_paned = right
+            right.connect("notify::max-position", lambda *_: GLib.idle_add(self._fit_info))
             right.set_size_request(300, -1)
             paned.set_end_child(right)
             paned.set_resize_end_child(False)
@@ -4915,6 +4926,20 @@ def run_gui(args):
             pos = max(90, mx - nat - 2)
             if pos != lp.get_position():
                 lp.set_position(pos)
+            return False
+
+        def _fit_info(self):
+            """Se till att informationsrutan (signaltyp + rullista + klartext) får sin minsta höjd."""
+            rp = self._ana_paned
+            H = rp.get_height()
+            mx = rp.get_property("max-position")
+            if H <= 0 or mx <= 0:
+                return False
+            info = rp.get_end_child()
+            min_h = info.measure(Gtk.Orientation.VERTICAL, max(1, rp.get_width()))[0]
+            mal = max(0, min(mx, H - min_h - 4))
+            if rp.get_position() > mal:
+                rp.set_position(mal)
             return False
 
         def _layout_cells(self, cols):
@@ -7007,7 +7032,31 @@ def run_gui(args):
             self.dsp_panel = None
             outer.set_end_child(right)
             self.toasts.set_child(outer)
-            tv.set_content(self.toasts)
+            grip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            grip.set_tooltip_text("Dra lodrätt här för att ändra fönstrets höjd")
+            grip.add_css_class("resize-grip")
+            grip.append(Gtk.Label(label="↕", xalign=0.5, hexpand=True, css_classes=["dim-label"]))
+            gdrag = Gtk.GestureDrag()
+            def _dra_fonsterhojd(gst, *_):
+                surf = self.get_surface()
+                if surf is None:
+                    return
+                dev = gst.get_current_event_device()
+                seat = self.get_display().get_default_seat()
+                ts = gst.get_current_event_time()
+                try:
+                    if hasattr(surf, "begin_resize"):
+                        surf.begin_resize(Gdk.SurfaceEdge.BOTTOM, dev, seat, ts)
+                    else:
+                        Gdk.Toplevel.begin_resize(surf, Gdk.SurfaceEdge.BOTTOM, dev, seat, ts)
+                except Exception:
+                    log.exception("Kunde inte starta fönsterdragning")
+            gdrag.connect("drag-begin", _dra_fonsterhojd)
+            grip.add_controller(gdrag)
+            rot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            rot.append(self.toasts)
+            rot.append(grip)
+            tv.set_content(rot)
             self.set_content(tv)
 
             self._load_bookmarks()
@@ -7659,8 +7708,22 @@ def run_gui(args):
         def analys_shown(self):
             return self.an_win is not None or self.bottom_nb.get_current_page() == self.an_page
 
+        def _ge_analys_plats(self):
+            """Flytta ner huvuddelaren så den nedre panelen (och signalanalysen) får plats."""
+            rp = getattr(self, "right_paned", None)
+            if rp is None:
+                return
+            H = rp.get_height()
+            if H <= 0:
+                return
+            want = min(400, int(H * 0.58))
+            if H > 400 and H - rp.get_position() < want:
+                rp.set_position(H - want)
+            self._bottom_grown = True
+
         def _on_bottom_page(self, nb, page, num):
             if num == self.an_page and self.an_win is None:
+                self._ge_analys_plats()
                 self.an_panel.open_on_tuned()
 
         def carrier_at(self, f, tol=None):
@@ -7732,12 +7795,7 @@ def run_gui(args):
             if show and self.an_win is None and self.bottom_nb.get_current_page() != self.an_page:
                 self.bottom_nb.set_current_page(self.an_page)
             if show and self.an_win is None:
-                rp = self.right_paned
-                H = rp.get_height()
-                want = min(370, int(H * 0.55))
-                if not self._bottom_grown and H > 400 and H - rp.get_position() < want:
-                    rp.set_position(H - want)      # ge analysen plats (en gång – sen bestämmer användaren)
-                self._bottom_grown = True
+                self._ge_analys_plats()
             if not self.engine.running:
                 self.toast("Starta mottagningen för att analysera signalen")
             self.view.queue_draw()
