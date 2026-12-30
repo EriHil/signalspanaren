@@ -36,6 +36,11 @@
 
 ## Ej släppt
 
+- **Rättat: rappakalja i klartextrutan på analoga signaler (2026-12-30).**
+  - **Orsak:** Automatiska avkodare styrdes av den råa mätningen, som kan hoppa under uppvärmningen. En AM-signal kunde mätas som BPSK/LIN och PSK-avkodaren tolkade modulationen som PSK31/PSK63 (t.ex. gav AM 7,300 MHz texten "lCak … Leeteeee …").
+  - **Åtgärd:** Avkodare körs inte automatiskt när bevismotorn visar AM, SSB, BRUS eller BÄRVÅG (tvingad avkodare och den gamla motorn är som förut). PSK-avkodaren kräver dessutom en upptagen bandbredd som passar symboltakten (högst 250 Hz eller 4 × baud), så breda signaler som mäts som BPSK inte ger PSK-text.
+  - **Prov:** AM 7,300 MHz gav förut 32 tecken text, nu ingen; samma sak för DCF77 (felklassad som LIN/BPSK) och NAA 24 kHz (felklassad som BPSK/MSK). Riktig PSK31 14,071 MHz avkodas som förut. Facitkorpusen oförändrad: signalfamilj 81/81, bandbredd 78/78, förslag 13/13, visat rätt 98 % av stegen; `--sjalvtest` OK.
+
 - **Facit/import och fältkontroller digitala signaler (2026-12-29).**
   - **`analystest.py importera`:** nytt kommando som gör om en sparad `.npy`+`.json`-inspelning till SigMF-facitklipp (`--fil`, `--frekvens`, `--fam`, `--bredd`, `--namn`). Avsedd för manuellt bekräftade signaler (halv-självlärande facitflöde), inte automatisk inlärning i körning.
   - **CW (amatörband, KiwiSDR sk5sm + RBN):** 3 starka CW-signaler analyserades och avkodades. Alla klassades OOK; anropssignalerna DK9PY, F5MMX och IZ3GEF återfanns i avkodningen. Hastigheten stämde bäst för F5MMX (25/25 wpm). Underlag: `/tmp/opencode/ss-cache/cw-jamforelse.json`.

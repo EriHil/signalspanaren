@@ -10922,6 +10922,12 @@ def selftest(seconds=4.0):
         good = want in text
         dec_ok &= good
         print(f"  Analysavkodare {name}: {'OK' if good else 'FEL'} ({feat['klass'] if feat else '–'})")
+    # PSK-avkodaren ska bara trigga på smala PSK-signaler, inte breda signaler som mäts som BPSK (t.ex. AM)
+    _p = V.PskAvkodare()
+    psk_smal = (not _p.passar({"fam": "BPSK", "baud": 62.5, "occ_bw": 4000, "f_mid": 0.0})
+                and _p.passar({"fam": "BPSK", "baud": 31.25, "occ_bw": 70, "f_mid": 0.0}))
+    dec_ok &= psk_smal
+    print(f"  Analysavkodare PSK-bandbredd: {'OK' if psk_smal else 'FEL'}")
     iq_ok = selftest_iq()
     iq_ok &= dabkal.selftest()
     webrx_ok = selftest_webrx()

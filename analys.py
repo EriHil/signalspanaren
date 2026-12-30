@@ -2264,16 +2264,28 @@ class Analyzer:
         feat["kandidater"] = signaldb.match(feat, f_abs, self.db, ac)
         zn, self._ptr = self.tap.since(self._ptr)
         vals, new = [], ""
+        # Automatiska avkodare körs inte när panelen visar analogt tal, brus eller ren bärvåg (bevismotorn):
+        # under uppvärmningen kan den råa mätningen hoppa (t.ex. AM → BPSK) och avkodarna gav då rappakalja
+        # i klartextrutan. En tvingad avkodare och den gamla motorn är som förut.
+        vis_fam = None
+        if self.ny_motor:
+            vis = (self.result or {}).get("visad")
+            vis_fam = vis.get("fam") if vis else None
+        auto_ok = self.tvinga is not None or vis_fam not in ("AM", "SSB", "BRUS", "BÄRVÅG")
         locked = [dd for dd in self.dec if dd.har_synk() and getattr(dd, "_ok_feat", None) is not None
                   and now - dd._ok_t < 4]
         passar_namn, kord = [], []
         for dd in self.dec:
+            if not auto_ok:
+                continue
             try:
                 if dd.passar(feat):
                     passar_namn.append(dd.namn)
             except Exception:
                 pass
         for dd in self.dec:
+            if not auto_ok:
+                continue
             if locked and dd not in locked and self.tvinga is None:
                 continue
             use = None

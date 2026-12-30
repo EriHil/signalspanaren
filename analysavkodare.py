@@ -1214,6 +1214,7 @@ def make_psk31(fs, text, baud=31.25):
 
 class PskAvkodare(FiAvkodare):
     namn = "PSK31 / PSK63"
+    BREDD_PER_BAUD = 4.0            # rimlig upptagen bandbredd i förhållande till symboltakten
 
     def __init__(self):
         self.reset()
@@ -1236,10 +1237,15 @@ class PskAvkodare(FiAvkodare):
     def passar(self, feat):
         if feat.get("msk"):
             return False                 # MSK-linjerna i z² är sedda: inte PSK (falsk synk på VLF-stationer)
+        b, occ = feat.get("baud") or 0, feat.get("occ_bw") or 0
+        # En PSK31/PSK63-signal är smal: upptagen bandbredd några gånger symboltakten (PSK31 ca 60–100 Hz).
+        # En bred signal som mäts som BPSK vid 62 Bd (t.ex. AM-rundradio) ska inte ge "PSK-text" ur bruset.
+        if occ > max(250.0, self.BREDD_PER_BAUD * (b or 31.25)):
+            return False
         k = feat.get("kandidater") or []
         if k and k[0][1]["namn"] in ("PSK31", "PSK63"):
             return True
-        fam, b, occ = feat.get("fam"), feat.get("baud") or 0, feat.get("occ_bw") or 0
+        fam = feat.get("fam")
         if fam in ("BPSK", "QPSK", "LIN") and (26 <= b <= 37 or 56 <= b <= 69):
             return True
         return fam == "BPSK" and 35 <= occ <= 150
