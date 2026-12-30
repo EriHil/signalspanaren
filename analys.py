@@ -332,6 +332,12 @@ def fit_bandwidth(z, fs, survey_bw, near_hz=300.0, lutning=False):
             and 200.0 <= r[1] < 0.4 * rs[1] and rs[0] - rs[1] / 2 <= r[0] <= rs[0] + rs[1] / 2:
         # (under 200 Hz: en egen smal signal – CW, bärvåg – bredvid eller ovanpå ett band, inte en bit av det)
         r = rs[:3]
+    # ett svagt fyllt band (modem) där den vanliga mätningen bara fångar mitten/huvudloben (kanterna
+    # ligger under den höga bruströskeln): det utslätade spektrumet visar hela bandet
+    if rs is not None and r is not None and rs[4] <= 5.0 and rs[6] >= 0.85 and 1500.0 <= rs[1] <= 4000.0 \
+            and 0.5 * rs[1] <= r[1] < 0.9 * rs[1] and abs(rs[0] - r[0]) <= 0.2 * rs[1] \
+            and rs[0] - rs[1] / 2 <= r[0] <= rs[0] + rs[1] / 2:
+        r = rs[:3]
     return r
 
 
@@ -358,16 +364,16 @@ def _fit_slat(z, fs, survey_bw, near_hz, kring=None, slat_hz=300.0, lutning=Fals
     Pd = 10 * np.log10(Ps + 1e-30)
     m = max(1, N // nfft)
     sigma = 5.57 / math.sqrt(m * K) * 1.5          # 1,5: Hann-fönstrets korrelerade grannpunkter
-    floor = float(np.percentile(Pd, 10)) + 1.28 * sigma
-    thr = floor + max(0.6, 3.0 * sigma)
+    floor = _golv_slat(f, Pd, survey_bw, sigma)
+    thr = floor + max(1.0, 4.0 * sigma)
     c = len(f) // 2
     r = max(1, int(max(near_hz, 800.0) / res))    # klicket ligger någonstans i talbandet, inte i mitten
     k0 = max(0, c - r) + int(np.argmax(Pd[max(0, c - r):c + r + 1]))
     if Pd[k0] < thr:
         return None
-    # hysteres: starta vid tröskeln, väx så länge bandet ligger tydligt över bruset (ett svagt modem
-    # doppar tillfälligt under tröskeln när kanalen fädar)
-    above = Pd > floor + max(0.3, 1.5 * sigma)
+    # hysteres: väx så länge bandet ligger tydligt över bruset. Tröskeln måste ligga klart över brusets
+    # spridning (3,5σ), annars vandrar kanten genom brusfluktuationer ut till fönsterkanten.
+    above = Pd > floor + max(0.8, 3.5 * sigma)
     gap = max(2, int(round(200.0 / res)))
 
     def edge(step):
@@ -458,6 +464,37 @@ def _vaxlar(z, fs, nfft, f1, f2):
     return float(np.corrcoef(p1, p2)[0, 1]) < -0.2
 
 
+def _sido_par_ur_sido(z, fs, nfft, fin, Pin, res, kc):
+    """Två starka sidotoppar på var sida om en tänkt bärvåg kc som turas om (FSK-par), inte
+    bärvåg + AM-sidband. Returnerar (avstånd, f1, f2) eller None."""
+    if len(fin) < 16 or kc is None or kc < 0 or kc >= len(fin):
+        return None
+    f0 = float(fin[kc])
+    db = 10 * np.log10(Pin + 1e-30)
+    golv = float(np.median(db))
+    sidor = []
+    for sgn in (-1, 1):
+        d = (fin - f0) * sgn
+        sel = (d >= max(150.0, 3.0 * res)) & (d <= 1200.0)
+        if not sel.any():
+            return None
+        idx = np.flatnonzero(sel)
+        k = idx[int(np.argmax(Pin[idx]))]
+        if float(db[k]) < golv + 6.0:
+            return None
+        sidor.append((float(fin[k]), float(db[k])))
+    f1, db1 = sidor[0]
+    f2, db2 = sidor[1]
+    dl, dr = abs(f0 - f1), abs(f2 - f0)
+    if abs(dl - dr) > max(40.0, 0.2 * max(dl, dr)):
+        return None
+    if abs(db1 - db2) > 12.0:
+        return None
+    if not _vaxlar(np.asarray(z, np.complex64), fs, nfft, f1, f2):
+        return None
+    return float(f2 - f1), f1, f2
+
+
 def _barvag_exakt(z, fs, f0, sok_hz=200.0):
     """Bärvågens frekvens exakt (≈ 1/längden Hz): starkaste toppen inom ±sok_hz från f0."""
     z = np.asarray(z, np.complex64)
@@ -526,6 +563,47 @@ def _utan_lutning(f, P):
     return P / 10 ** (trend / 10)
 
 
+def _brusgolv(f, Pd, survey_bw, sigma):
+    """Brusgolv i dB för ett spektrum över survey_bw. De lägsta 10 % är brus så länge signalen inte
+    täcker nästan hela överblicken. Ett smalt stoppband/notch ytterst i överblicken kan dock dra ned
+    10:e percentilen – då tas golvet ur 20:e i stället (signalen når ned dit bara i hörnet)."""
+    sel = np.abs(f) <= survey_bw / 2
+    Pk = Pd[sel] if int(sel.sum()) >= 32 else Pd
+    p10, p20 = np.percentile(Pk, [10, 20])
+    # Om fönstret når ut i mottagarfiltrets stoppband (< -25 dB) så att 10:e percentilen faller ned i stupet, utgå från 20:e.
+    return float(p20 + 0.84 * sigma if float(Pk.min()) < p20 - 25.0 and p20 - p10 > 2.5 else p10 + 1.28 * sigma)
+
+
+def _golv_slat(f, Pd, survey_bw, sigma):
+    """Brusgolv för det utslätade spektrumet. Ett vanligt percentilgolv (som _brusgolv) räcker inte här:
+    mottagarfiltrets kant kan dra ned 10–20 % av punkterna även när bruset annars är en helt jämn platå.
+    Därför letas den lägsta tydliga brusplatån upp som en topp i värdefördelningen; finns ingen sådan
+    (breda signaler som fyller hela överblicken) faller vi tillbaka på _brusgolv."""
+    sel = np.abs(f) <= survey_bw / 2
+    Pk = Pd[sel] if int(sel.sum()) >= 32 else Pd
+    N = len(Pk)
+    if N < 32:
+        return _brusgolv(f, Pd, survey_bw, sigma)
+    sig = max(float(sigma), 0.12)
+    lo, hi = float(Pk.min()), float(Pk.max())
+    w = max(0.35, 1.5 * sig)
+    nb = int(np.clip(np.ceil((hi - lo) / w), 8, 600))
+    h, edges = np.histogram(Pk, bins=nb, range=(lo, hi + 1e-9))
+    hs = np.convolve(h.astype(float), [0.25, 0.5, 0.25], mode="same")
+    minh = max(2.0, 0.02 * N)
+    p10, p20 = np.percentile(Pk, [10, 20])
+    old = float(p20 + 0.84 * sigma if float(Pk.min()) < p20 - 25.0 and p20 - p10 > 2.5 else p10 + 1.28 * sigma)
+    # Lägsta toppen som ligger i den nedre delen av fördelningen (inte uppe på en bred signal).
+    kand = [edges[i] + 0.5 * w for i in range(1, len(hs) - 1)
+            if hs[i] >= hs[i - 1] and hs[i] >= hs[i + 1] and hs[i] >= minh
+            and edges[i] + 0.5 * w <= p20 + max(1.0, 1.5 * sig)]
+    if not kand:
+        return old
+    center = kand[0]
+    band = Pk[np.abs(Pk - center) <= max(2.0 * sig, w)]
+    return float(np.median(band)) if len(band) >= 4 else float(center)
+
+
 def _fit_res(z, fs, survey_bw, near_hz, nfft, slapp=False, lutning=False):
     N = len(z)
     f, P = _welch(z, fs, nfft)
@@ -542,9 +620,7 @@ def _fit_res(z, fs, survey_bw, near_hz, nfft, slapp=False, lutning=False):
     # den uppmätta spridningen blir för stor när signalen täcker större delen av överblicken).
     m = max(1, N // nfft)
     sigma = 5.57 / math.sqrt(m)
-    p10, p20 = np.percentile(Pd, [10, 20])
-    # Om fönstret når ut i mottagarfiltrets stoppband (< -25 dB) så att 10:e percentilen faller ned i stupet, utgå från 20:e.
-    floor = float(p20 + 0.84 * sigma if float(Pd.min()) < p20 - 25.0 and p20 - p10 > 2.5 else p10 + 1.28 * sigma)
+    floor = _brusgolv(f, Pd, survey_bw, sigma)
     thr = floor + max(3.0, 4.0 * sigma)
     c = len(f) // 2
     r = max(1, int(near_hz / res))
@@ -563,6 +639,12 @@ def _fit_res(z, fs, survey_bw, near_hz, nfft, slapp=False, lutning=False):
     # bärvågens andel av effekten inom ±2 kHz (oberoende av upplösningen): AM ≈ 0,8–0,95
     andel = float(P[max(0, k0 - 2):k0 + 3].sum()) / (float(omg.sum()) + 1e-30)
     barvag = topp_bredd < 150 and andel >= 0.3 and _spegel(Pd, res, k0) >= 0.45
+    # talmodulering (SSB): amplituden varierar tydligt i 10 ms-rutor; digitala modem är nästan
+    # konstanta (CV < 0,12). Används för att tillåta formanthål och mjuka svackor vid grannskiljning.
+    tal = False
+    if not barvag:
+        env = _smooth(np.abs(z), max(3, int(fs * 0.01)))
+        tal = float(env.std() / (env.mean() + 1e-12)) >= 0.2
 
     def edge(step):
         k, last, miss = k0, k0, 0
@@ -575,9 +657,11 @@ def _fit_res(z, fs, survey_bw, near_hz, nfft, slapp=False, lutning=False):
                 if barvag:
                     tillat = max(gap, int(round(900.0 / res)), int(0.35 * abs(last - k0)))
                 else:
-                    # utan bärvåg: luckan växer med signalen men högst 250 Hz – smala signaler tätt
-                    # intill varandra (FT8, CW) ska inte slås ihop
-                    tillat = min(gap, max(2, int(round(20.0 / res)), int(0.15 * abs(last - k0))))
+                    # utan bärvåg: luckan växer med signalen men högst ~250 Hz – smala signaler tätt
+                    # intill varandra (FT8, CW) ska inte slås ihop. Tal har en mjukare spektral form
+                    # med hål mellan formanterna (0,25) än digitala modem (0,15).
+                    f_gap = 0.25 if tal else 0.15
+                    tillat = min(gap, max(2, int(round(20.0 / res)), int(f_gap * abs(last - k0))))
                 if miss > tillat:
                     break
         return last
@@ -587,6 +671,13 @@ def _fit_res(z, fs, survey_bw, near_hz, nfft, slapp=False, lutning=False):
         return None
     # för smal överblick: signalen når kanten eller fyller nästan hela fönstret
     kant = a <= gap or b >= len(f) - 1 - gap or (b - a + 1) > 0.75 * len(f)
+    if not kant and (b - a + 1) > 0.35 * len(f):
+        # En bred signal (t.ex. WFM) kan fylla fönstret så att de lägsta 10–20 % redan är signalens
+        # skuldra, inte brus. Då är golvet för högt och bredden underskattas. En riktig brusplatå
+        # har liten spridning mellan 10:e och 20:e percentilen (teori ≈ 0,44σ).
+        p10, p20 = np.percentile(Pd, [10, 20])
+        if p20 - p10 > max(0.8, 1.8 * sigma):
+            kant = True
     dl, dr = float(f[k0] - f[a]), float(f[b] - f[k0])
     if barvag and min(dl, dr) < min(400.0, 0.3 * max(dl, dr, 1e-9)):
         barvag = False      # tonen ligger i kanten av signalen (FSK-ton), inte mitt i (AM-bärvåg)
@@ -596,9 +687,18 @@ def _fit_res(z, fs, survey_bw, near_hz, nfft, slapp=False, lutning=False):
         rest = np.r_[Pd[a:max(a, k0 - w)], Pd[k0 + w + 1:b + 1]]
         if len(rest) and float(rest.max()) > Pd[k0] - 8:
             barvag = False
-    if barvag and b - a > 8 and float(np.mean(above[a:b + 1])) < 0.3:
-        barvag = False      # glesa brustoppar kring en ensam bärvåg (RWM) är inga AM-sidband
     nyck = barvag and _nycklad(z, fs, float(f[k0]))
+    if barvag and not nyck:
+        # AM: bärvågen är mitten och sidbanden är spegelbilder. Den vanliga tröskeln fångar ofta bara
+        # de starkaste formanterna; svaga yttre sidband syns bättre i det utslätade spektrumet.
+        # Nycklade bärvågor (RWM) har breda nyckelklick men inga symmetriska sidbandsband.
+        sym = _sym_am_bredd(f, P, k0, res, survey_bw, m) if b - a > 8 else None
+        rw = float(f[b] - f[a]) + res
+        gles = b - a > 8 and float(np.mean(above[a:b + 1])) < 0.3
+        if sym is not None and sym >= max(600.0, (1.5 if gles else 1.15) * rw):
+            return float(f[k0]), sym, False
+        if gles:
+            barvag = False      # glesa brustoppar kring en ensam bärvåg (RWM) är inga AM-sidband
     if nyck:
         # nycklad bärvåg (RWM:s sekundpulser, CW): "sidbanden" är nyckelklick som bär mer än 1 % av
         # effekten – bredden är bärvågens, mätt där toppen fallit 20 dB (som för CW)
@@ -625,7 +725,8 @@ def _fit_res(z, fs, survey_bw, near_hz, nfft, slapp=False, lutning=False):
         half = max(float(f[k0] - f[a]), float(f[b] - f[k0])) + res / 2
         return float(f[k0]), 2 * half, kant
     a, b = _narrow_peak(Pd, res, a, b, k0)
-    a, b = _split_valleys(Pd, res, a, b, k0, thr)
+    a, b = _split_valleys(Pd, res, a, b, k0, thr, djup=8.0 if tal else 10.0,
+                          min_andel=0.4 if tal else 0.6, nara_hz=350.0 if tal else 0.0)
     if lutning and (b - a) * res > 600.0:
         # VLF/LF: smala stationer (MSK ~230 Hz) tätt intill varandra – dela även vid svackor med bara
         # 300 Hz signal på var sida (på kortvåg skulle det klyva FSK-par)
@@ -668,6 +769,45 @@ def _narrow_peak(Pd, res, a, b, k0, ner=20.0, smal_hz=150.0):
     return i, j
 
 
+def _sym_am_bredd(f, P, k0, res, survey_bw, m):
+    """Bredd på symmetriska AM-sidband kring bärvågen k0 (Hz), eller None om inga syns.
+    Spektrumet slätas (~300 Hz) så att svaga sidband lyfts över bruset; både övre och undre
+    sidbandet vid samma avstånd måste ligga över bruset (en ensam grannstation räcker inte).
+    Yttersta 15 % av överblicken lämnas utanför (mottagarens kant och grannkanaler)."""
+    K = max(3, int(round(300.0 / res)))
+    if len(P) < 4 * K:
+        return None
+    Ps = uniform_filter1d(P, K, mode="nearest")
+    Pds = 10 * np.log10(Ps + 1e-30)
+    sig = 5.57 / math.sqrt(max(1, m * K)) * 1.5
+    fl = _golv_slat(f, Pds, survey_bw, sig)
+    minrel = max(0.5, 1.5 * sig)
+    meanrel = max(1.0, 3.0 * sig)
+    dmax = min(int(0.85 * survey_bw / 2 / res), k0, len(f) - 1 - k0)
+    d0 = min(max(2, int(round(150.0 / res))), dmax)
+    if dmax - d0 < 4:
+        return None
+    min_run = max(3, int(round(120.0 / res)))
+    gate = np.zeros(dmax + 1, bool)
+    for d in range(d0, dmax + 1):
+        a = float(Pds[k0 - d] - fl)
+        b = float(Pds[k0 + d] - fl)
+        gate[d] = min(a, b) >= minrel and 0.5 * (a + b) >= meanrel
+    slut = -1
+    d = d0
+    while d <= dmax:
+        if gate[d]:
+            e = d
+            while e + 1 <= dmax and gate[e + 1]:
+                e += 1
+            if e - d + 1 >= min_run:
+                slut = max(slut, e)
+            d = e + 1
+        else:
+            d += 1
+    return None if slut < 0 else 2.0 * (slut + 0.5) * res
+
+
 def _spegel(Pd, res, k, lo_hz=150.0, hi_hz=3000.0):
     """Hur lika spektrumet är på båda sidor om bin k (korrelation −1…1). AM:s sidband är spegelbilder
     av varandra (uppmätt +0,6…0,76 på riktiga AM-sändningar), FT8/CW/FSK nära 0."""
@@ -681,36 +821,40 @@ def _spegel(Pd, res, k, lo_hz=150.0, hi_hz=3000.0):
     return float(np.corrcoef(a_, b_)[0, 1])
 
 
-def _split_valleys(Pd, res, a, b, k0, thr, djup=10.0, sida_hz=600.0, am_skydd=True):
+def _split_valleys(Pd, res, a, b, k0, thr, djup=10.0, sida_hz=600.0, am_skydd=True, nara_hz=0.0, min_andel=0.6):
     """Skiljer signaler som ligger tätt intill varandra (t.ex. modem med 3 kHz mellanrum):
     delar vid svackor som är minst `djup` dB under nivån på båda sidor, när det finns minst
     `sida_hz` bred signal på var sida. Behåller delen med k0. Görs inte om det finns en tydlig
-    smal bärvåg (AM): talets hål i sidbanden ska inte klyva sändningen."""
+    smal bärvåg nära klicket (AM). Svackor närmast k0 hoppas över – de är formanthål i målsignalen,
+    inte gränser mot en granne."""
     if b - a < 8:
         return a, b
     seg = Pd[a:b + 1]
+    kk = k0 - a
     sm = _smooth(seg, max(3, int(round(80.0 / res))))
     plat = float(np.percentile(sm, 75))
     topp = int(np.argmax(seg))
     smal = np.count_nonzero(seg > seg[topp] - 6) * res < 150
-    if am_skydd and smal and seg[topp] > plat + 10:
+    if am_skydd and smal and seg[topp] > plat + 10 and abs(topp - kk) * res <= 400.0:
         return a, b                                  # bärvåg + sidband: en signal
     W = max(2, int(round(sida_hz / res)))
+    nara = max(2, int(round(nara_hz / res)))
     snitt = []
     for i in range(1, len(sm) - 1):
         if not (sm[i] <= sm[i - 1] and sm[i] <= sm[i + 1]):
             continue
+        if abs(i - kk) < nara:
+            continue                                 # formanthål nära målsignalens topp
         v, h = sm[max(0, i - W):i], sm[i + 1:i + 1 + W]
         if len(v) < W // 2 or len(h) < W // 2:
             continue
         nv = min(float(np.percentile(v, 75)), float(np.percentile(h, 75)))
-        if nv - sm[i] >= djup and np.count_nonzero(v > sm[i] + 6) * res >= sida_hz * 0.6 \
-                and np.count_nonzero(h > sm[i] + 6) * res >= sida_hz * 0.6:
+        if nv - sm[i] >= djup and np.count_nonzero(v > sm[i] + 6) * res >= sida_hz * min_andel \
+                and np.count_nonzero(h > sm[i] + 6) * res >= sida_hz * min_andel:
             if not snitt or i - snitt[-1] > W // 2:
                 snitt.append(i)
     if not snitt:
         return a, b
-    kk = k0 - a
     lo_i = max([i for i in snitt if i < kk], default=-1) + 1
     hi_i = min([i for i in snitt if i > kk], default=len(seg)) - 1
     # krymp till det som ligger över tröskeln inom delen
@@ -866,6 +1010,7 @@ def analyze(z, fs, bw):
     # Söks i mittersta delen av signalen (inte bara exakt i kanalens mitt – osymmetriska sidband och
     # grannsignaler flyttar mitten).
     car_frac, car_f = 0.0, None
+    altpar = None
     if sel_ok := (Pin.size > 8):
         nara = np.abs(fin - mid) <= max(0.2 * occ, 4 * res)
         if nara.any():
@@ -874,6 +1019,8 @@ def analyze(z, fs, bw):
             tot = float(Pin[(fin >= lo - res) & (fin <= hi + res)].sum()) + 1e-30
             car_frac, car_f = car_p / tot, float(fin[kc])
             out["spegel"] = _spegel(10 * np.log10(Pin + 1e-30), res, kc)
+            if car_frac >= 0.4 and out["spegel"] >= 0.45:
+                altpar = _sido_par_ur_sido(z, fs, nfft, fin, Pin, res, kc)
     out["barvag_andel"] = car_frac
     # Symboltakten för pulsformad PSK/QAM ligger nära bandbredden (bw ≈ baud·(1+β), dvs baud ≈ 0,7–0,95·bw),
     # så den söks just där. Linjer kring 0,5·bw kommer från ljud/toner (tal, FSK, flertonsmodem) – uppmätt
@@ -1014,10 +1161,17 @@ def analyze(z, fs, bw):
         # nycklad bärvåg (RWM:s tidspulser, CW): hård nyckling ger breda nyckelklick som ser ut som
         # AM-sidband, men AM-rundradio har en bärvåg som är på hela tiden
         fam = "OOK"
-    elif car_frac >= 0.4 and cv_c > 0.06 and not narrow and out.get("spegel", 0) >= 0.45:
+    elif car_frac >= 0.4 and cv_c > 0.06 and not narrow and out.get("spegel", 0) >= 0.45 \
+            and altpar is None:
         fam = "AM"                 # bärvågen bär större delen av effekten (OFDM-piloter: några procent)
     elif psk:
         fam = psk
+    elif cv_c < 0.2 and dev > max(3 * res, 0.08 * occ) and syll < 2.0 and occ >= 1500 \
+            and nlev <= 2:
+        # FM har nästan konstant envelope (cv_c < 0,2) och stor frekvensavvikelse, även när
+        # multiplexen ger en skenbar symbollinje i envelopen (linjära modem har cv_c ≥ 0,25).
+        # Flertonsmodem (nlev > 2) har också konstant envelope men ska till FSK/MFSK-grenen.
+        fam = "FM"
     elif single and syll < 1.5:
         # en bärvåg med symboltakt – inte OFDM/AM/FM även om spektrumet rippar. Tal (stavelser, 2–3,5 dB
         # ljudvariation) kan ge en skenbar symbollinje/ram, modem har jämn effekt (< 0,7 dB)
@@ -1037,10 +1191,16 @@ def analyze(z, fs, bw):
         # syll: tal har stavelser (2,2–3,5 dB i analystest), modem jämn effekt (< 0,7) – talets
         # grundton ger annars ett "tonraster" som ser ut som OFDM-bärvågor
         fam = "OFDM"
-    elif car >= 15 and cv_c > 0.06 and occ >= 1500 and out.get("spegel", 0) >= 0.35:
+    elif car >= 15 and cv_c > 0.06 and occ >= 1500 and out.get("spegel", 0) >= 0.35 \
+            and altpar is None:
         fam = "AM"
     elif baud and bstr >= 14 and cv_c > 0.15 and syll < 1.5:
         fam = "LIN"
+    elif altpar is not None and not psk:
+        fam = "FSK2"               # två alternerande sidotoppar kring en stark mitt (FSK-par, inte AM)
+        shift = altpar[0]
+        nlev = 2
+        tones = np.array(altpar[1:])
     elif tva_toner and not psk:
         fam = "FSK2"               # två toner i spektrumet (svag FSK där histogrammet smetats ut)
         shift = tva_toner[0]
@@ -1050,8 +1210,11 @@ def analyze(z, fs, bw):
         # smal signal där bärvågen bär effekten (CHU/RWM på långt håll: bärvåg + svaga sidband);
         # kraftigt varierande envelope = nycklad (RWM:s tidspulser, CW), annars en bärvåg
         fam = "OOK" if (onoff or cv_c >= 0.35) else "BÄRVÅG"
-    elif occ < 400 and out.get("duty", 1.0) < 0.6 and cv_c >= 0.3 and car_frac >= 0.15 and nlev <= 1 and not psk:
-        # svag nycklad bärvåg: av/på-detektorn ger upp i bruset, men påslagstiden och bärvågen syns
+    elif occ < 400 and out.get("duty", 1.0) < 0.6 and cv_c >= 0.3 and car_frac >= 0.15 and not psk \
+            and (nlev <= 1 or (shift and shift < 0.35 * occ)):
+        # svag nycklad bärvåg: av/på-detektorn ger upp i bruset, men påslagstiden och bärvågen syns.
+        # Bruset kan ge två nära liggande toppar i momentanfrekvensen; de är inget FSK-par när
+        # avståndet är litet mot bandbredden.
         fam = "OOK"
     elif onoff and occ < 800 and nlev <= 1:
         # smal, nyckelad signal (CW, RWM:s tidspulser) – inte SSB även om envelopen varierar mycket
@@ -1893,7 +2056,7 @@ class Analyzer:
     # Automatisk bandbredd: först en bred överblick, sedan smalnas kanalen av till signalens bredd.
     FIT_MIN_SURVEY = 10000.0
     FIT_MAX_SURVEY = 250e3
-    FIT_MAX_TRIES = 3
+    FIT_MAX_TRIES = 4
 
     def set_target(self, f, bw, auto=False, flagga=False):
         """auto=True: bw är bara en första gissning – analysen mäter själv signalens bredd.

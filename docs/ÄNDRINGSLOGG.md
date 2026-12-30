@@ -36,6 +36,19 @@
 
 ## Ej släppt
 
+- **Facit/import och fältkontroller digitala signaler (2026-12-29).**
+  - **`analystest.py importera`:** nytt kommando som gör om en sparad `.npy`+`.json`-inspelning till SigMF-facitklipp (`--fil`, `--frekvens`, `--fam`, `--bredd`, `--namn`). Avsedd för manuellt bekräftade signaler (halv-självlärande facitflöde), inte automatisk inlärning i körning.
+  - **CW (amatörband, KiwiSDR sk5sm + RBN):** 3 starka CW-signaler analyserades och avkodades. Alla klassades OOK; anropssignalerna DK9PY, F5MMX och IZ3GEF återfanns i avkodningen. Hastigheten stämde bäst för F5MMX (25/25 wpm). Underlag: `/tmp/opencode/ss-cache/cw-jamforelse.json`.
+  - **FT8 (20/40 m, sk5sm + PSK Reporter):** avkodaren gav 16/42/35 meddelanden i tre perioder; frekvens/anropssignal stämde mot PSK Reporter (t.ex. EC3A 14,075344 MHz, 9A7R 7,076844 MHz). Enskild FT8-signal analyserades som MFSK ~50 Hz (rätt familj/bredd); hela trånga FT8-band gav opålitlig helbandsklassning.
+  - **PACTOR (sk5sm):** tydliga breda multibärvågssignaler på 7,047/7,065 kHz (~2,0–2,2 kHz upptagen) hittades, men analyser låstes på delbärare (OOK/FSK4/OKÄND med för smal bredd). Ingen PACTOR-avkodning (proprietärt).
+  - **Digital svepning 160–10 m (32 frekvenser, sk5sm):** 22 aktiva klipp sparade i `/tmp/opencode/ss-digital-scan/`, sammanställning i `/tmp/opencode/ss-cache/digital-scan.jsonl`. Säkert: isolerade signaler (CW/enskild FT8). Osäkert: trånga fler-signalsband, FT4/BÄRVÅG-felklassning, RTTY/PACTOR i blandmiljö.
+  - **Militärt/STANAG (24 frekvenser):** 8,494 MHz gav LIN 2203 Hz med kandidat STANAG 4285 (rimlig). Övriga mil-frekvenser var svaga/otydliga vid tillfället. Cache: `/tmp/opencode/ss-cache/mil-scan.jsonl`.
+  - **Regressionsprov:** en testad regeländring för smal BÄRVÅG gav regression (DCF77 blev OKÄND) och återställdes. Syntetiskt 12/12 och `--sjalvtest` OK.
+
+- **Signalanalysen: breddmätning och klassning (2026-12-29).**
+  - **Breddmätning:** brusgolvet för utslätade spektrum är robust mot mottagarfiltrets kant och notchar; svaga fyllda band (t.ex. STANAG 4285) mäts över hela bandet; AM med gles modulation hittar symmetriska sidband; SSB skiljer grannstationer med talmodulering och formanthål; WFM-auto fortsätter expandera när signalen fyller fönstret utan synligt brusgolv.
+  - **Klassning:** FSK-par med stark mitt (DDH7) skiljs från AM med tidskorrelation; svag nycklad bärvåg (RWM) blir OOK; lokal FM-rundradio klassas som FM även när multiplexen ger en skenbar enveloplinje.
+  - **Mätverktyg och facit:** `analystest.py` stöder en valfri startgissning `_gissning` per klipp (för breda WFM-signaler). Facitkorpusen är utökad med 13 validerade klipp från nya KiwiSDR-servrar och lokal RTL-SDR (FM 98,897 MHz), totalt 69 inspelade + 12 syntetiska. Senaste mätning: signalfamilj 81/81, bandbredd 78/78, förslag 13/13, visat rätt 98 % av stegen; `--sjalvtest` OK.
 - **Radioklocka** (ny fil `radioklocka.py`). Programmet avkodar tid och datum från långvågens tidssignaler: DCF77 (77,5 kHz), MSF (60 kHz), TDF (162 kHz), WWVB (60 kHz) och JJY (40/60 kHz).
   - **Användning**: slå på brytaren **Radioklocka** under Avkodare och ställ in stationens frekvens, eller tryck **Gå till DCF77**.
   - **Visning**: tiden kommer efter 1–2 minuter. Den visas i statusraden och i fliken Avkodat, tillsammans med hur mycket datorns klocka skiljer sig från stationen.

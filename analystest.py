@@ -235,7 +235,8 @@ def mat(args):
     t0 = time.time()
     for typ, namn, z, rate, facit in fall:
         f_sig = float(facit.get("frekvens") or 5.0e6)
-        an, feats = kor_analys(z, rate, f_sig, mitt=float(facit.get("_mitt") or f_sig))
+        an, feats = kor_analys(z, rate, f_sig, gissning=float(facit.get("_gissning") or GISSNING),
+                               mitt=float(facit.get("_mitt") or f_sig))
         res = sammanfatta(an, feats)
         rader.append({"typ": typ, "namn": namn, "facit": facit, "res": res, **bedom(facit, res)})
     print(f"\n{'Signal':40} {'Facit':12} {'Fick':12} {'Bredd facit':>18} {'Uppmätt':>10}  Fam  Bredd Visat Byten Förslag")
@@ -383,6 +384,32 @@ def spela_in(args):
     print(f"Sparat {base}.sigmf-meta (topp {kontroll(z, rate):.0f} dB över bruset)")
     return 0
 
+def importera(args):
+    """Importera en sparad inspelning (.npy + .json) som facit-klipp i SigMF-format."""
+    pth = args.fil
+    for ext in ('.json', '.npy'):
+        if pth.endswith(ext):
+            pth = pth[:-len(ext)]
+    z = np.load(pth + '.npy').astype(np.complex64)
+    m = json.load(open(pth + '.json', encoding='utf-8'))
+    fs = float(m.get('fs', m.get('sample_rate')))
+    mitt = float(m.get('mitt', m.get('freq', m.get('frequency'))))
+    if args.frekvens:
+        f = float(args.frekvens) * (1e6 if float(args.frekvens) < 1000 else 1)
+    else:
+        f = float(m.get('signal_freq', m.get('frekvens', mitt)))
+    facit = {
+        "namn": args.namn or f"{args.fam} {f / 1e6:.4f} MHz",
+        "frekvens": f,
+        "fam": args.fam.split(','),
+        "bredd": _intervall(args.bredd) if args.bredd else None,
+    }
+    if args.kandidat:
+        facit["kandidat"] = args.kandidat
+    base = spara_klipp(args.mapp, facit, z, fs, mitt, m.get('addr', ''))
+    print(f"Sparat {base}.sigmf-meta (topp {kontroll(z, fs):.0f} dB över bruset)")
+    return 0
+
 
 def testa_cw(_args):
     fs = 12000.0
@@ -514,8 +541,15 @@ def main():
     e.add_argument("--sekunder", type=float, default=20.0)
     cw = sub.add_parser("cw", help="testa CW-avkodningen, valfritt med en WAV-inspelning")
     cw.add_argument("--wav", metavar="FIL", help="avkoda CW-ljud från en mono- eller stereo-WAV")
+    im = sub.add_parser("importera", help="importera sparad .npy+.json-inspelning som facit-klipp")
+    im.add_argument("--fil", required=True, help="sökväg till .npy/.json (utan eller med ändelse)")
+    im.add_argument("--frekvens", help="signalens frekvens i MHz eller Hz (standard: mitt från json)")
+    im.add_argument("--fam", required=True, help="signalfamilj, t.ex. AM,SSB,FSK2")
+    im.add_argument("--bredd", help="förväntad bandbredd i Hz, t.ex. 1800-3200")
+    im.add_argument("--kandidat", help="förväntat namn i signaldatabasen")
+    im.add_argument("--namn")
     args = p.parse_args()
-    return {"mat": mat, "samla": samla, "spela-in": spela_in, "cw": testa_cw}[args.kommando](args)
+    return {"mat": mat, "samla": samla, "spela-in": spela_in, "cw": testa_cw, "importera": importera}[args.kommando](args)
 
 
 if __name__ == "__main__":
