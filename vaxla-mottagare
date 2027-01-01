@@ -1,0 +1,336 @@
+#!/usr/bin/env bash
+# vaxla-mottagare – växlar mellan SDR++ och Signalspanaren så att bara ett
+# program åt gången håller RTL-SDR-dongeln.
+#
+# Användning:
+#   vaxla-mottagare                 växla till det andra programmet
+#   vaxla-mottagare sdrpp           se till att SDR++ kör
+#   vaxla-mottagare signalspanaren  se till att Signalspanaren (prov) kör i TETRA-läge
+
+set -u
+
+HOME="${HOME:-/home/eh}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/vaxla-mottagare"
+LOG="$STATE/vaxla.log"
+LOCK="$STATE/lock"
+SDRPP_LOG="$STATE/sdrpp.log"
+SIG_LOG="$STATE/signalspanaren.log"
+SIG_STATE_LOG="$HOME/.local/state/signalspanaren-prov/signalspanaren.log"
+SIG_LAUNCHER="$HOME/.local/bin/signalspanaren-prov"
+SDRPP_BIN="/usr/bin/sdrpp"
+
+mkdir -p "$STATE"
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
+
+notify() {
+    local title="$1" body="$2" icon="${3:-sdrpp}"
+    log "NOTIS: $title – $body"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a "Växla mottagare" -i "$icon" "$title" "$body" >/dev/null 2>&1 || true
+    fi
+}
+
+# Rotera loggen så att den inte växer obegränsat.
+if [ -f "$LOG" ] && [ "$(wc -l <"$LOG" 2>/dev/null || echo 0)" -gt 3000 ]; then
+    tail -n 1000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+fi
+
+# Bara en växling i taget.
+exec 9>"$LOCK"
+if ! flock -n 9; then
+    notify "Växlar redan" "Vänta tills den pågående växlingen är klar." "dialog-information"
+    exit 0
+fi
+
+is_alive() {
+    local pid="$1" st
+    st=$(ps -o stat= -p "$pid" 2>/dev/null) || return 1
+    [ -n "$st" ] && [ "${st:0:1}" != "Z" ]
+}
+
+sdrpp_pids() {
+    local p
+    for p in $(pgrep -x sdrpp 2>/dev/null || true); do
+        is_alive "$p" && printf '%s\n' "$p"
+    done
+}
+
+signalspanaren_pids() {
+    local p comm
+    for p in $(pgrep -f 'share/signalspanaren(-prov)?/signalspanaren\.py' 2>/dev/null || true); do
+        [ "$p" = "$$" ] && continue
+        comm=$(ps -o comm= -p "$p" 2>/dev/null) || continue
+        case "$comm" in
+            python|python3) is_alive "$p" && printf '%s\n' "$p" ;;
+        esac
+    done
+}
+
+# Hitta RTL-dongelns /dev/bus/usb/...-nod, både via öppna filhandtag och lsusb.
+rtl_paths() {
+    local p
+    {
+        for p in "$@"; do
+            [ -d "/proc/$p/fd" ] || continue
+            find "/proc/$p/fd" -lname '/dev/bus/usb/*' -printf '%l\n' 2>/dev/null || true
+        done
+        if command -v lsusb >/dev/null 2>&1; then
+            lsusb 2>/dev/null | awk '/0bda:2838|0bda:2832|RTL2838|RTL2832|Nooelec/ { d=$4; sub(":", "", d); printf "/dev/bus/usb/%s/%s\n", $2, d }'
+        fi
+    } | sort -u
+}
+
+device_busy() {
+    local d="$1"
+    if command -v fuser >/dev/null 2>&1 && fuser "$d" >/dev/null 2>&1; then
+        return 0
+    fi
+    find /proc/[0-9]*/fd -lname "$d" -print -quit 2>/dev/null | grep -q . && return 0
+    return 1
+}
+
+wait_device_free() {
+    local devs="$1" d busy deadline=$((SECONDS + 15))
+    [ -z "$devs" ] && return 0
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        busy=0
+        for d in $devs; do
+            if device_busy "$d"; then
+                busy=1
+                break
+            fi
+        done
+        [ "$busy" -eq 0 ] && return 0
+        sleep 0.25
+    done
+    return 1
+}
+
+stop_pids() {
+    local pids="$1" name="$2" p alive deadline
+    [ -z "$pids" ] && return 0
+    log "Stoppar $name: $(echo $pids | tr '\n' ' ')"
+    kill -TERM $pids 2>/dev/null || true
+    deadline=$((SECONDS + 10))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        alive=0
+        for p in $pids; do
+            is_alive "$p" && alive=1
+        done
+        if [ "$alive" -eq 0 ]; then
+            log "$name stoppad"
+            return 0
+        fi
+        sleep 0.2
+    done
+    log "$name svarar inte – tvingar avslut"
+    kill -KILL $pids 2>/dev/null || true
+    sleep 1
+}
+
+wait_for_proc() {
+    local fn="$1" pids deadline=$((SECONDS + 25))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        pids=$($fn)
+        if [ -n "$pids" ]; then
+            printf '%s\n' "$pids"
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+
+run_log() {
+    awk -v id="RUN $RUN_ID" 'index($0, id) { f = 1 } f' "$1" 2>/dev/null || true
+}
+
+start_sdrpp_and_wait() {
+    local pids p i txt
+    printf '\n===== RUN %s =====\n' "$RUN_ID" >>"$SDRPP_LOG"
+    log "Startar SDR++"
+    # SDR++ startar den källa som senast var vald. Står den på t.ex. "File" (efter en filuppspelning)
+    # öppnas aldrig dongeln och källan startar inte – välj alltid RTL-SDR här.
+    python3 - <<'PY' >>"$LOG" 2>&1 || true
+import json, os
+p = os.path.expanduser("~/.config/sdrpp/config.json")
+try:
+    c = json.load(open(p))
+    if c.get("source") != "RTL-SDR":
+        print(f"SDR++ stod på källan {c.get('source')!r} – byter till RTL-SDR")
+        c["source"] = "RTL-SDR"
+        json.dump(c, open(p, "w"), indent=4)
+except Exception as ex:
+    print("Kunde inte kontrollera SDR++-källan:", ex)
+PY
+    # stdbuf -oL: utan den blir stdout fullt buffrad när den omdirigeras till sdrpp.log,
+    # och "Start!"/"post-init"-raderna når aldrig loggen i tid (skriptet dödade då ett
+    # fullt fungerande SDR++ efter 35 s). Med radbuffring syns raderna direkt.
+    setsid --fork sh -c 'exec 9>&-; exec "$0" "$@"' stdbuf -oL "$SDRPP_BIN" --autostart >>"$SDRPP_LOG" 2>&1 </dev/null
+    if ! pids=$(wait_for_proc sdrpp_pids); then
+        notify "SDR++ startade inte" "Se $SDRPP_LOG." "dialog-error"
+        return 1
+    fi
+    p=${pids%%$'\n'*}
+    for i in $(seq 1 140); do
+        txt=$(run_log "$SDRPP_LOG")
+        if printf '%s' "$txt" | grep -q "No device selected"; then
+            notify "SDR++ kunde inte öppna dongeln" "Dongeln var upptagen. Se $SDRPP_LOG." "dialog-error"
+            stop_pids "$p" "SDR++"
+            return 1
+        fi
+        # SDR++ 1.3.2 loggar "Start!" – men bara om loggen spolas fram i tid, därav stdbuf -oL ovan.
+        if printf '%s' "$txt" | grep -q "Start!"; then
+            log "SDR++ har startat källan (PID $p)"
+            return 0
+        fi
+        if printf '%s' "$txt" | grep -q "post-init for scanner" \
+           && printf '%s' "$txt" | sed 's/\x1b\[[0-9;]*m//g' | grep -q "Tune: [1-9]"; then
+            log "SDR++ har startat källan (PID $p, ingen Start!-rad i 1.3.2)"
+            return 0
+        fi
+        if ! is_alive "$p"; then
+            notify "SDR++ avslutades under starten" "Se $SDRPP_LOG." "dialog-error"
+            return 1
+        fi
+        sleep 0.25
+    done
+    # Utan "Start!" har källan aldrig startat, även om processen håller en USB-nod.
+    notify "SDR++ startade inte källan" "Källan svarade inte. Se $SDRPP_LOG." "dialog-error"
+    stop_pids "$p" "SDR++"
+    return 1
+}
+
+start_signalspanaren_and_wait() {
+    local pids p i start_offset new
+    printf '\n===== RUN %s =====\n' "$RUN_ID" >>"$SIG_LOG"
+    start_offset=$(stat -c%s "$SIG_STATE_LOG" 2>/dev/null || echo 0)
+    log "Startar Signalspanaren (prov) i TETRA-läge på 427,650 MHz"
+    setsid --fork sh -c 'exec 9>&-; exec "$0" "$@"' "$SIG_LAUNCHER" \
+        --kalla rtl --frekvens 427.65 --mod TETRA --tetra-avkodning --start >>"$SIG_LOG" 2>&1 </dev/null
+    if ! pids=$(wait_for_proc signalspanaren_pids); then
+        notify "Signalspanaren startade inte" "Se $SIG_LOG och $SIG_STATE_LOG." "dialog-error"
+        return 1
+    fi
+    p=${pids%%$'\n'*}
+    for i in $(seq 1 140); do
+        new=$(tail -c "+$((start_offset + 1))" "$SIG_STATE_LOG" 2>/dev/null || true)
+        if printf '%s' "$new" | grep -q "Mottagning startad"; then
+            if find "/proc/$p/fd" -lname '/dev/bus/usb/*' -print -quit 2>/dev/null | grep -q .; then
+                log "Signalspanaren har startat mottagningen och håller dongeln (PID $p)"
+                return 0
+            fi
+            log "Signalspanaren rapporterar mottagning startad (PID $p)"
+            return 0
+        fi
+        if printf '%s' "$new" | grep -q -E "RTL-SDR slutade leverera|No device selected|Kunde inte öppna"; then
+            notify "Signalspanaren kunde inte öppna dongeln" "Se $SIG_STATE_LOG." "dialog-error"
+            stop_pids "$p" "Signalspanaren"
+            return 1
+        fi
+        if ! is_alive "$p"; then
+            notify "Signalspanaren avslutades under starten" "Se $SIG_LOG och $SIG_STATE_LOG." "dialog-error"
+            return 1
+        fi
+        sleep 0.25
+    done
+    notify "Signalspanaren startade inte mottagningen" "Se $SIG_STATE_LOG." "dialog-error"
+    stop_pids "$p" "Signalspanaren"
+    return 1
+}
+
+raise_window() {
+    local match="$1" script="$STATE/raise.js"
+    command -v gdbus >/dev/null 2>&1 || return 0
+    gdbus introspect --session --dest org.kde.KWin --object-path /Scripting >/dev/null 2>&1 || return 0
+    cat >"$script" <<EOF
+const ws = workspace;
+const wins = ws.windowList();
+for (let i = 0; i < wins.length; i++) {
+    const w = wins[i];
+    if ((w.caption || "").indexOf("$match") >= 0) {
+        ws.activeWindow = w;
+    }
+}
+EOF
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.loadScript "$script" "vaxla-raise-$RUN_ID" >/dev/null 2>&1 || true
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.start >/dev/null 2>&1 || true
+}
+
+target="${1:-}"
+case "$target" in
+    ""|auto) target="" ;;
+    sdrpp|sdr++|sdr) target=sdrpp ;;
+    signalspanaren|signal|prov|signalspanaren-prov) target=signalspanaren ;;
+    *)
+        echo "Användning: vaxla-mottagare [sdrpp|signalspanaren]" >&2
+        exit 2
+        ;;
+esac
+
+RUN_ID="$$-$(date +%s)"
+sdr=$(sdrpp_pids)
+sig=$(signalspanaren_pids)
+log "Läge: sdrpp=[$(echo $sdr | tr '\n' ' ')] signalspanaren=[$(echo $sig | tr '\n' ' ')] mål=${target:-auto}"
+
+if [ -z "$target" ]; then
+    if [ -n "$sdr" ] && [ -z "$sig" ]; then
+        target=signalspanaren
+    elif [ -n "$sig" ] && [ -z "$sdr" ]; then
+        target=sdrpp
+    else
+        target=sdrpp
+    fi
+fi
+
+# Redan rätt program och inget annat som håller dongeln?
+if [ "$target" = sdrpp ] && [ -n "$sdr" ] && [ -z "$sig" ]; then
+    notify "SDR++ kör redan" "RTL-dongeln används av SDR++." "sdrpp"
+    raise_window "SDR++"
+    exit 0
+fi
+if [ "$target" = signalspanaren ] && [ -n "$sig" ] && [ -z "$sdr" ]; then
+    notify "Signalspanaren kör redan" "RTL-dongeln används av Signalspanaren." "se.eh.Signalspanaren"
+    raise_window "Signalspanaren"
+    exit 0
+fi
+
+devs=$(rtl_paths $sdr $sig)
+if ! lsusb 2>/dev/null | grep -q -E '0bda:2838|0bda:2832|RTL2838|RTL2832|Nooelec'; then
+    notify "RTL-dongeln hittades inte" \
+        "Kontrollera USB-kontakten (gärna direkt i datorn, inte via hubb) och försök igen." \
+        "dialog-error"
+    exit 1
+fi
+stop_pids "$sdr" "SDR++"
+stop_pids "$sig" "Signalspanaren"
+
+# Vänta tills USB-noden är fri. Om vi inte hittade någon nod tidigare, sök igen.
+[ -z "$devs" ] && devs=$(rtl_paths)
+if ! wait_device_free "$devs"; then
+    notify "Dongeln är fortfarande upptagen" \
+        "Kunde inte frigöra RTL-SDR. Stäng programmet som använder den och försök igen." \
+        "dialog-error"
+    exit 1
+fi
+sleep 0.5
+
+if [ "$target" = sdrpp ]; then
+    start_sdrpp_and_wait || exit 1
+    sleep 2
+    raise_window "SDR++"
+    notify "SDR++ startad" "Signalspanaren stoppades. RTL-dongeln används nu av SDR++." "sdrpp"
+else
+    start_signalspanaren_and_wait || exit 1
+    sleep 2
+    raise_window "Signalspanaren"
+    notify "Signalspanaren startad" \
+        "SDR++ stoppades. RTL-dongeln används nu av Signalspanaren (TETRA, 427,650 MHz)." \
+        "se.eh.Signalspanaren"
+fi
+
+log "Klar: $target kör"
+exit 0
